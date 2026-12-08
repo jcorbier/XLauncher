@@ -1560,6 +1560,530 @@ final class UpdaterConfigParserTests: XCTestCase {
         // Although 2 folders are updatable, availableUpdatesCount should count 1 pack!
         XCTAssertEqual(updateManager.availableUpdatesCount, 1)
     }
+
+    // MARK: - SkunkCrafts 4.2.x Compatibility Tests
+
+    private func makeMockSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockSkunkCraftsURLProtocol.self]
+        return URLSession(configuration: cfg)
+    }
+
+    func testSkunkCrafts420PublicChannelsParsingPreservesCaseAndDots() throws {
+        let addonDir = tempDir.appendingPathComponent("PublicChannelAddon")
+        try fm.createDirectory(at: addonDir, withIntermediateDirectories: true)
+
+        let cfgFile = addonDir.appendingPathComponent("skunkcrafts_updater.cfg")
+        let cfgContent = """
+        name|Falcon 8X
+        module|https://cdn.example.com/main/
+        version|12.0r1
+        locked|false
+        zone|custom
+        channel.Public beta|https://cdn.example.com/beta/
+        channel.v2.0 RC|https://cdn.example.com/rc2/
+        channel.Main|https://cdn.example.com/invalid-main/
+        channel.stable|https://cdn.example.com/invalid-stable/
+        channel.legacy.module|https://cdn.example.com/legacy/
+        """
+        try cfgContent.write(to: cfgFile, atomically: true, encoding: .utf8)
+
+        let service = SkunkCraftsUpdaterService.shared
+        let parsed = service.parseConfig(at: cfgFile, defaultName: "Falcon 8X")
+        XCTAssertNotNil(parsed)
+        guard let parsed else { return }
+
+        XCTAssertEqual(parsed.activeChannel, "stable")
+        XCTAssertTrue(parsed.availableChannels.contains("Public beta"))
+        XCTAssertTrue(parsed.availableChannels.contains("v2.0 RC"))
+        XCTAssertTrue(parsed.availableChannels.contains("legacy"))
+        XCTAssertFalse(parsed.availableChannels.contains("Main"))
+
+        let publicNames = parsed.publicChannels.map(\.name)
+        XCTAssertEqual(publicNames, ["Public beta", "v2.0 RC"])
+
+        let rc = parsed.publicChannels.first(where: { $0.name == "v2.0 RC" })
+        XCTAssertEqual(rc?.module, "https://cdn.example.com/rc2/")
+        XCTAssertTrue(rc?.isPublic ?? false)
+    }
+
+    func testSkunkCrafts420PublicChannelSyncLifecycle() throws {
+        let addonDir = tempDir.appendingPathComponent("PublicSyncAddon")
+        let channelsDir = addonDir.appendingPathComponent("skunkcrafts/channels")
+        try fm.createDirectory(at: channelsDir, withIntermediateDirectories: true)
+
+        let service = SkunkCraftsUpdaterService.shared
+        let prodURL = "https://cdn.example.com/prod/"
+
+        // Pre-existing private channel pointing at depot_priv
+        let privFile = channelsDir.appendingPathComponent("Private Beta.cfg")
+        try "channel|Private Beta\nmodule|https://cdn.example.com/priv/\nzone|custom\n".write(to: privFile, atomically: true, encoding: .utf8)
+
+        // Pre-existing removed channel
+        let removedFile = channelsDir.appendingPathComponent("Opted Out.cfg.removed")
+        try "channel|Opted Out\nmodule|https://cdn.example.com/optout/\nzone|custom\npublic|true\n".write(to: removedFile, atomically: true, encoding: .utf8)
+
+        // 1. Initial sync: adds Public beta (public|true) without switching active channel, keeps Private Beta private, ignores Opted Out & prod URL
+        service.syncPublicChannels([
+            (name: "Public beta", url: "https://cdn.example.com/beta/"),
+            (name: "Same As Private", url: "https://cdn.example.com/priv/"),
+            (name: "Opted Out", url: "https://cdn.example.com/optout/"),
+            (name: "Prod Clone", url: prodURL)
+        ], in: addonDir, isProductionDepot: true, productionBaseURL: prodURL)
+
+        XCTAssertNil(service.activeChannelNameFromDisk(in: addonDir))
+        let stored1 = service.loadStoredChannels(in: addonDir)
+        XCTAssertEqual(stored1.active.count, 2)
+        XCTAssertTrue(stored1.active.contains(where: { $0.info.name == "Public beta" && $0.info.isPublic }))
+        XCTAssertTrue(stored1.active.contains(where: { $0.info.name == "Private Beta" && !$0.info.isPublic }))
+
+        // User picks "Public beta"
+        service.setChannel("Public beta", in: addonDir)
+
+        // 2. Rename on same URL: "Public beta" -> "Open Beta", active channel.cfg updates automatically
+        service.syncPublicChannels([
+            (name: "Open Beta", url: "https://cdn.example.com/beta/")
+        ], in: addonDir, isProductionDepot: true, productionBaseURL: prodURL)
+
+        XCTAssertEqual(service.activeChannelNameFromDisk(in: addonDir), "Open Beta")
+        XCTAssertTrue(fm.fileExists(atPath: channelsDir.appendingPathComponent("Open Beta.cfg").path))
+        XCTAssertFalse(fm.fileExists(atPath: channelsDir.appendingPathComponent("Public beta.cfg").path))
+
+        // 3. Move URL on same name "Open Beta"
+        service.syncPublicChannels([
+            (name: "Open Beta", url: "https://cdn.example.com/beta2/")
+        ], in: addonDir, isProductionDepot: true, productionBaseURL: prodURL)
+
+        let moved = service.resolveChannel(channelName: "Open Beta", in: addonDir)
+        XCTAssertEqual(moved?.module, "https://cdn.example.com/beta2/")
+
+        // 4. Add a second unfollowed public channel, then test withdrawal ONLY on production depot
+        service.syncPublicChannels([
+            (name: "Open Beta", url: "https://cdn.example.com/beta2/"),
+            (name: "Experimental", url: "https://cdn.example.com/exp/")
+        ], in: addonDir, isProductionDepot: true, productionBaseURL: prodURL)
+        XCTAssertTrue(fm.fileExists(atPath: channelsDir.appendingPathComponent("Experimental.cfg").path))
+
+        // Checking a non-production depot without "Experimental" must NOT withdraw it
+        service.syncPublicChannels([], in: addonDir, isProductionDepot: false, productionBaseURL: prodURL)
+        XCTAssertTrue(fm.fileExists(atPath: channelsDir.appendingPathComponent("Experimental.cfg").path))
+
+        // Checking production depot without either: "Experimental" (not followed) is .withdrawn, while "Open Beta" (followed) stays active
+        service.syncPublicChannels([], in: addonDir, isProductionDepot: true, productionBaseURL: prodURL)
+        XCTAssertFalse(fm.fileExists(atPath: channelsDir.appendingPathComponent("Experimental.cfg").path))
+        XCTAssertTrue(fm.fileExists(atPath: channelsDir.appendingPathComponent("Experimental.cfg.withdrawn").path))
+        XCTAssertTrue(fm.fileExists(atPath: channelsDir.appendingPathComponent("Open Beta.cfg").path))
+
+        // Switching back to stable then checking production depot withdraws "Open Beta" too
+        service.setChannel("stable", in: addonDir)
+        service.syncPublicChannels([], in: addonDir, isProductionDepot: true, productionBaseURL: prodURL)
+        XCTAssertFalse(fm.fileExists(atPath: channelsDir.appendingPathComponent("Open Beta.cfg").path))
+        XCTAssertTrue(fm.fileExists(atPath: channelsDir.appendingPathComponent("Open Beta.cfg.withdrawn").path))
+    }
+
+    func testSkunkCrafts423MainDepot404FallbackAndNon404NoFallback() async throws {
+        let addonDir = tempDir.appendingPathComponent("Fallback423Addon")
+        let channelsDir = addonDir.appendingPathComponent("skunkcrafts/channels")
+        try fm.createDirectory(at: channelsDir, withIntermediateDirectories: true)
+
+        // Private beta channel starts with 'a' ("alpha-priv") — MUST be skipped by 404 fallback in favor of public channel
+        try "channel|alpha-priv\nmodule|https://mock.depot/priv/\nzone|custom\n".write(
+            to: channelsDir.appendingPathComponent("alpha-priv.cfg"), atomically: true, encoding: .utf8
+        )
+
+        let cfgFile = addonDir.appendingPathComponent("skunkcrafts_updater.cfg")
+        try """
+        name|New Aircraft
+        module|https://mock.depot/main/
+        version|0.9.0
+        zone|custom
+        channel.Public beta|https://mock.depot/public-beta/
+        channel.ZZ Beta|https://mock.depot/zz-beta/
+        """.write(to: cfgFile, atomically: true, encoding: .utf8)
+
+        let service = SkunkCraftsUpdaterService(session: makeMockSession())
+        let parsed = service.parseConfig(at: cfgFile, defaultName: "New Aircraft")!
+
+        // A. Main returns 404 -> falls back to alphabetically first public channel ("Public beta"), fetches whitelist from there
+        MockSkunkCraftsURLProtocol.setHandler { request in
+            guard let url = request.url else { throw URLError(.badURL) }
+            let path = url.path
+            if url.absoluteString.hasPrefix("https://mock.depot/main/") {
+                let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+            if url.absoluteString.hasPrefix("https://mock.depot/public-beta/skunkcrafts_updater.cfg") {
+                let body = "name|New Aircraft\nmodule|https://mock.depot/main/\nversion|1.0.0b1\nlocked|false\nzone|custom\n"
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(body.utf8))
+            }
+            if path.hasSuffix("skunkcrafts_updater_whitelist.txt") && url.absoluteString.hasPrefix("https://mock.depot/public-beta/") {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data("missing.txt|12345\n".utf8))
+            }
+            if path.hasSuffix("skunkcrafts_updater_blacklist.txt") || path.hasSuffix("skunkcrafts_updater_sizeslist.txt") {
+                let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+        defer { MockSkunkCraftsURLProtocol.setHandler(nil) }
+
+        let result = try await service.checkAddonStatus(folderURL: addonDir, config: parsed)
+        XCTAssertEqual(result.latestVersion, "1.0.0b1")
+        XCTAssertTrue(result.isUpdateAvailable)
+        // User choice MUST remain on Main (no channel.cfg forcing Public beta)
+        XCTAssertNil(service.activeChannelNameFromDisk(in: addonDir))
+
+        // Local config version and module must not be overwritten with beta URL on check
+        let reparsedAfterFallback = service.parseConfig(at: cfgFile, defaultName: "New Aircraft")!
+        XCTAssertEqual(reparsedAfterFallback.version, "0.9.0")
+        XCTAssertEqual(reparsedAfterFallback.remoteManifestURL, "https://mock.depot/main/")
+
+        // B. Main returns HTTP 500 -> must fail and NOT fall back to public beta!
+        MockSkunkCraftsURLProtocol.setHandler { request in
+            guard let url = request.url else { throw URLError(.badURL) }
+            if url.absoluteString.hasPrefix("https://mock.depot/main/") {
+                let resp = HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+            XCTFail("Must not hit fallback channel when main returns 500: \(url)")
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+
+        do {
+            _ = try await service.checkAddonStatus(folderURL: addonDir, config: parsed)
+            XCTFail("Expected 500 error to propagate instead of falling back")
+        } catch {
+            // Expected failure
+        }
+    }
+
+    func testSkunkCrafts424And427SharedFolderScanning() throws {
+        let pluginsRoot = tempDir.appendingPathComponent("Plugins")
+
+        // 4.2.4 PythonPlugins: misplaced root cfg + valid 1st-level plugin + invalid 2nd-level nested cfg
+        let pyRoot = pluginsRoot.appendingPathComponent("PythonPlugins")
+        let pyValid = pyRoot.appendingPathComponent("MyPyPlugin")
+        let pyNested = pyValid.appendingPathComponent("SubFolder/NestedPlugin")
+        try fm.createDirectory(at: pyNested, withIntermediateDirectories: true)
+        try "name|InvalidPyRoot\n".write(to: pyRoot.appendingPathComponent("skunkcrafts_updater.cfg"), atomically: true, encoding: .utf8)
+        try "name|My Python Plugin\n".write(to: pyValid.appendingPathComponent("skunkcrafts_updater.cfg"), atomically: true, encoding: .utf8)
+        try "name|TooDeep\n".write(to: pyNested.appendingPathComponent("skunkcrafts_updater.cfg"), atomically: true, encoding: .utf8)
+
+        // 4.2.7 FlyWithLua: FlyWithLua itself has a cfg + Scripts/ has invalid root cfg + valid script folder
+        let fwlRoot = pluginsRoot.appendingPathComponent("FlyWithLua")
+        let fwlScriptsRoot = fwlRoot.appendingPathComponent("Scripts")
+        let fwlScriptValid = fwlScriptsRoot.appendingPathComponent("MyLuaScripts")
+        try fm.createDirectory(at: fwlScriptValid, withIntermediateDirectories: true)
+        try "name|FlyWithLua NG+\n".write(to: fwlRoot.appendingPathComponent("skunkcrafts_updater.cfg"), atomically: true, encoding: .utf8)
+        try "name|InvalidScriptsRoot\n".write(to: fwlScriptsRoot.appendingPathComponent("skunkcrafts_updater.cfg"), atomically: true, encoding: .utf8)
+        try "name|My Lua Pack\n".write(to: fwlScriptValid.appendingPathComponent("skunkcrafts_updater.cfg"), atomically: true, encoding: .utf8)
+
+        // "(disabled)" parked folder must be ignored (§1.2)
+        let disabledPlugin = pluginsRoot.appendingPathComponent("(disabled)/ParkedPlugin")
+        try fm.createDirectory(at: disabledPlugin, withIntermediateDirectories: true)
+        try "name|Parked Plugin\n".write(to: disabledPlugin.appendingPathComponent("skunkcrafts_updater.cfg"), atomically: true, encoding: .utf8)
+
+        var warnings: [String] = []
+        let found = UpdateManager.scanDirectoryForAddons(
+            subFolderURL: pluginsRoot,
+            category: .plugin,
+            logWarning: { warnings.append($0) }
+        )
+
+        let foundNames = Set(found.map(\.name))
+        XCTAssertTrue(foundNames.contains("My Python Plugin"))
+        XCTAssertTrue(foundNames.contains("FlyWithLua NG+"))
+        XCTAssertTrue(foundNames.contains("My Lua Pack"))
+        XCTAssertFalse(foundNames.contains("InvalidPyRoot"))
+        XCTAssertFalse(foundNames.contains("InvalidScriptsRoot"))
+        XCTAssertFalse(foundNames.contains("TooDeep"))
+        XCTAssertFalse(foundNames.contains("Parked Plugin"))
+
+        // FlyWithLua/Scripts/<scripts> should be categorized as .luaScript
+        let luaAddon = found.first(where: { $0.name == "My Lua Pack" })
+        XCTAssertEqual(luaAddon?.addonCategory, .luaScript)
+
+        // Two warnings logged for shared root cfg files
+        XCTAssertEqual(warnings.count, 2)
+    }
+
+    func testSkunkCrafts4210AbsorbBetaFileDoesNotOverrideExistingChoice() throws {
+        let addonDir = tempDir.appendingPathComponent("Beta4210Addon")
+        let channelsDir = addonDir.appendingPathComponent("skunkcrafts/channels")
+        try fm.createDirectory(at: channelsDir, withIntermediateDirectories: true)
+
+        try "name|Plane\nmodule|https://cdn.example.com/prod/\nversion|1.0\n".write(
+            to: addonDir.appendingPathComponent("skunkcrafts_updater.cfg"), atomically: true, encoding: .utf8
+        )
+        try "channel|beta\nmodule|https://cdn.example.com/beta/\nzone|custom\n".write(
+            to: channelsDir.appendingPathComponent("beta.cfg"), atomically: true, encoding: .utf8
+        )
+
+        let service = SkunkCraftsUpdaterService.shared
+
+        // 1. User is on default Main (no skunkcrafts/channel.cfg exists). Re-dropping beta file with enabled|true must NOT switch user to beta.
+        let redroppedBeta = addonDir.appendingPathComponent("skunkcrafts_updater_beta.cfg")
+        try "module|https://cdn.example.com/beta/\nzone|custom\nenabled|true\n".write(
+            to: redroppedBeta, atomically: true, encoding: .utf8
+        )
+        service.absorbBetaFiles(in: addonDir)
+        XCTAssertFalse(fm.fileExists(atPath: redroppedBeta.path))
+        XCTAssertNil(service.activeChannelNameFromDisk(in: addonDir))
+
+        // 2. Beta file pointing at production depot adds nothing and is removed (§2.4 Rule 1)
+        let prodBeta = addonDir.appendingPathComponent("skunkcrafts_updater_beta_fake.cfg")
+        try "module|https://cdn.example.com/prod/\nzone|custom\n".write(to: prodBeta, atomically: true, encoding: .utf8)
+        service.absorbBetaFiles(in: addonDir)
+        XCTAssertFalse(fm.fileExists(atPath: prodBeta.path))
+        XCTAssertEqual(service.loadStoredChannels(in: addonDir).active.count, 1)
+
+        // 3. Beta file with same depot URL and explicit channel|Renamed Beta renames existing channel without duplicating (§2.4 Rule 2)
+        let renameBeta = addonDir.appendingPathComponent("skunkcrafts_updater_beta.cfg")
+        try "module|https://cdn.example.com/beta/\nzone|custom\nchannel|Renamed Beta\nenabled|true\n".write(
+            to: renameBeta, atomically: true, encoding: .utf8
+        )
+        service.absorbBetaFiles(in: addonDir)
+        let storedAfterRename = service.loadStoredChannels(in: addonDir).active
+        XCTAssertEqual(storedAfterRename.count, 1)
+        XCTAssertEqual(storedAfterRename.first?.info.name, "Renamed Beta")
+        XCTAssertNil(service.activeChannelNameFromDisk(in: addonDir))
+    }
+
+    func testSkunkCrafts4211MainNameCollisionAndRemoval() throws {
+        let addonDir = tempDir.appendingPathComponent("MainName4211Addon")
+        try fm.createDirectory(at: addonDir, withIntermediateDirectories: true)
+
+        let cfgFile = addonDir.appendingPathComponent("skunkcrafts_updater.cfg")
+        try """
+        name|Plane
+        module|https://cdn.example.com/prod/
+        main_name|Public beta
+        channel.Public beta|https://cdn.example.com/beta/
+        """.write(to: cfgFile, atomically: true, encoding: .utf8)
+
+        let service = SkunkCraftsUpdaterService.shared
+        let parsed = service.parseConfig(at: cfgFile, defaultName: "Plane")
+        // §2.7: main_name matching an existing channel name must be ignored
+        XCTAssertNil(parsed?.mainName)
+
+        // Removing main_name from production depot strips main_name when clearMainName == true
+        try "name|Plane\nmodule|https://cdn.example.com/prod/\nmain_name|Release\n".write(
+            to: cfgFile, atomically: true, encoding: .utf8
+        )
+        try service.updateLocalConfigFile(
+            at: cfgFile,
+            remoteName: "Plane",
+            remoteVersion: "2.0",
+            remoteModule: "https://cdn.example.com/prod/",
+            remoteZone: "custom",
+            mainName: nil,
+            isStable: true,
+            clearMainName: false
+        )
+        let keptContent = try String(contentsOf: cfgFile, encoding: .utf8)
+        XCTAssertTrue(keptContent.contains("main_name|Release"))
+
+        try service.updateLocalConfigFile(
+            at: cfgFile,
+            remoteName: "Plane",
+            remoteVersion: "2.0",
+            remoteModule: "https://cdn.example.com/prod/",
+            remoteZone: "custom",
+            mainName: nil,
+            isStable: true,
+            clearMainName: true
+        )
+        let clearedContent = try String(contentsOf: cfgFile, encoding: .utf8)
+        XCTAssertFalse(clearedContent.contains("main_name|"))
+    }
+
+    func testSkunkCrafts4212CaseInsensitiveRootChangelogAndReadme() async throws {
+        let addonDir = tempDir.appendingPathComponent("ReleaseNotes4212Addon")
+        try fm.createDirectory(at: addonDir, withIntermediateDirectories: true)
+
+        let cfgFile = addonDir.appendingPathComponent("skunkcrafts_updater.cfg")
+        try """
+        name|Notes Plane
+        module|https://mock.notes/main/
+        version|1.0
+        zone|custom
+        """.write(to: cfgFile, atomically: true, encoding: .utf8)
+
+        // Local changelog exists on disk, which MUST NOT be shown when reachable depot publishes neither (§1.5)
+        try "Local stale notes\n".write(to: addonDir.appendingPathComponent("changelog.txt"), atomically: true, encoding: .utf8)
+
+        let service = SkunkCraftsUpdaterService(session: makeMockSession())
+        let config = service.parseConfig(at: cfgFile, defaultName: "Notes Plane")!
+
+        // 1. Remote publishes "Changelog.txt" (mixed case) in whitelist; verify ?v= query param is sent
+        MockSkunkCraftsURLProtocol.clearRecordedURLs()
+        MockSkunkCraftsURLProtocol.setHandler { request in
+            guard let url = request.url else { throw URLError(.badURL) }
+            if url.path == "/main/skunkcrafts_updater.cfg" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data("name|Notes Plane\nversion|1.1\n".utf8))
+            }
+            if url.path == "/main/skunkcrafts_updater_whitelist.txt" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data("Changelog.txt|111\nREADME.txt|222\n".utf8))
+            }
+            if url.path == "/main/Changelog.txt" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data("1.1\n- Fixed bug\n".utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { MockSkunkCraftsURLProtocol.setHandler(nil) }
+
+        let notes = try await service.fetchReleaseNotes(for: addonDir, config: config)
+        XCTAssertEqual(notes, "1.1\n- Fixed bug\n")
+        let changelogReq = MockSkunkCraftsURLProtocol.recordedURLs().first(where: { $0.path == "/main/Changelog.txt" })
+        XCTAssertEqual(changelogReq?.query, "v=1.1")
+
+        // 2. Remote publishes only "README.txt" (no changelog)
+        MockSkunkCraftsURLProtocol.setHandler { request in
+            guard let url = request.url else { throw URLError(.badURL) }
+            if url.path == "/main/skunkcrafts_updater.cfg" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data("name|Notes Plane\nversion|1.2\n".utf8))
+            }
+            if url.path == "/main/skunkcrafts_updater_whitelist.txt" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data("README.txt|222\n".utf8))
+            }
+            if url.path == "/main/README.txt" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data("Readme contents\n".utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let readme = try await service.fetchReleaseNotes(for: addonDir, config: config)
+        XCTAssertEqual(readme, "Readme contents\n")
+
+        // 3. Remote publishes neither -> must return nil rather than falling back to local stale copy
+        MockSkunkCraftsURLProtocol.setHandler { request in
+            guard let url = request.url else { throw URLError(.badURL) }
+            if url.path == "/main/skunkcrafts_updater.cfg" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data("name|Notes Plane\nversion|1.3\n".utf8))
+            }
+            if url.path == "/main/skunkcrafts_updater_whitelist.txt" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data("objects/plane.obj|999\n".utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let emptyNotes = try await service.fetchReleaseNotes(for: addonDir, config: config)
+        XCTAssertNil(emptyNotes)
+    }
+
+    func testPackMissingMembersDetection() {
+        let dummyURL = tempDir.appendingPathComponent("Dummy")
+        let decl1 = SkunkCraftsPackMember(memberId: "m-01", defaultFolder: "Custom Scenery/Pack_01", depotURL: "https://cdn.example.com/01/")
+        let decl2 = SkunkCraftsPackMember(memberId: "m-02", defaultFolder: "Custom Scenery/Pack_02", depotURL: "https://cdn.example.com/02/")
+        let decl3 = SkunkCraftsPackMember(memberId: "m-03", defaultFolder: "Custom Scenery/Pack_03", depotURL: "https://cdn.example.com/03/")
+
+        let installed1 = UpdateManager.UpdatableAddon(
+            name: "Part 1",
+            addonCategory: .scenery,
+            folderName: "Pack_01",
+            folderURL: dummyURL,
+            updaterType: .skunkcrafts,
+            configFileURL: dummyURL,
+            packId: "p",
+            memberId: "m-01",
+            packName: "My Pack",
+            packMembers: [decl1, decl2, decl3]
+        )
+
+        let installed2 = UpdateManager.UpdatableAddon(
+            name: "Part 2",
+            addonCategory: .scenery,
+            folderName: "Pack_02",
+            folderURL: dummyURL,
+            updaterType: .skunkcrafts,
+            configFileURL: dummyURL,
+            packId: "p",
+            memberId: "m-02",
+            packName: "My Pack",
+            packMembers: [decl2, decl3]
+        )
+
+        let pack = UpdateManager.UpdatablePack(
+            packId: "p",
+            packName: "My Pack",
+            category: .scenery,
+            updaterType: .skunkcrafts,
+            members: [installed1, installed2]
+        )
+
+        XCTAssertEqual(pack.missingMembers.count, 1)
+        XCTAssertEqual(pack.missingMembers.first?.memberId, "m-03")
+    }
+}
+
+private final class MockSkunkCraftsURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias RequestHandler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: RequestHandler?
+    nonisolated(unsafe) private static var recorded: [URL] = []
+
+    static func setHandler(_ newHandler: RequestHandler?) {
+        lock.lock()
+        handler = newHandler
+        lock.unlock()
+    }
+
+    static func clearRecordedURLs() {
+        lock.lock()
+        recorded.removeAll()
+        lock.unlock()
+    }
+
+    static func recordedURLs() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        MockSkunkCraftsURLProtocol.lock.lock()
+        let currentHandler = MockSkunkCraftsURLProtocol.handler
+        if let url = request.url {
+            MockSkunkCraftsURLProtocol.recorded.append(url)
+        }
+        MockSkunkCraftsURLProtocol.lock.unlock()
+
+        guard let currentHandler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+
+        do {
+            let (response, data) = try currentHandler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }
 
 

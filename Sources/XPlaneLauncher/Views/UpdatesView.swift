@@ -167,10 +167,22 @@ struct UpdatesView: View {
     }
 }
 
+private func formatChannelDisplayName(_ ch: String, mainChannelName: String?) -> String {
+    if ch.lowercased() == "stable" {
+        if let mainName = mainChannelName, !mainName.isEmpty {
+            return mainName
+        }
+        return "Main"
+    }
+    let hasSpaceOrUpper = ch.contains(" ") || ch.contains(where: { $0.isUppercase })
+    return hasSpaceOrUpper ? ch : ch.capitalized
+}
+
 struct UpdatableAddonRow: View {
     @Environment(UpdateManager.self) var updateManager
     let addon: UpdateManager.UpdatableAddon
     var onShowReleaseNotes: ((UpdateManager.UpdatableAddon) -> Void)? = nil
+    @State private var channelPendingRemoval: String? = nil
 
     var categoryColor: Color {
         switch addon.addonCategory {
@@ -231,15 +243,16 @@ struct UpdatableAddonRow: View {
                     let channel = addon.activeChannel.lowercased()
                     let isCustomMain = (channel == "stable" && addon.mainChannelName != nil && !addon.mainChannelName!.isEmpty)
                     if (channel != "stable" && channel != "release" && !channel.isEmpty) || isCustomMain {
-                        let isBeta = (channel == "beta")
-                        let badgeText = isCustomMain ? addon.mainChannelName! : addon.activeChannel.uppercased()
+                        let badgeText = isCustomMain
+                            ? addon.mainChannelName!
+                            : formatChannelDisplayName(addon.activeChannel, mainChannelName: addon.mainChannelName)
                         Text(badgeText)
                             .font(.caption2)
                             .fontWeight(.bold)
-                            .foregroundStyle(isBeta ? .purple : .blue)
+                            .foregroundStyle(isCustomMain ? .blue : .purple)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background((isBeta ? Color.purple : Color.blue).opacity(0.15))
+                            .background((isCustomMain ? Color.blue : Color.purple).opacity(0.15))
                             .clipShape(Capsule())
                     }
                 }
@@ -253,7 +266,7 @@ struct UpdatableAddonRow: View {
                         let channelSuffix: String = {
                             let ch = addon.activeChannel.lowercased()
                             if ch != "stable" && ch != "release" && !ch.isEmpty {
-                                return " (\(addon.activeChannel.capitalized) Channel)"
+                                return " (\(formatChannelDisplayName(addon.activeChannel, mainChannelName: addon.mainChannelName)) Channel)"
                             } else if let mainName = addon.mainChannelName, !mainName.isEmpty {
                                 return " (\(mainName) Channel)"
                             }
@@ -361,13 +374,24 @@ struct UpdatableAddonRow: View {
                 NSWorkspace.shared.activateFileViewerSelecting([addon.folderURL])
             }
         }
-    }
-
-    private func channelDisplayName(_ ch: String) -> String {
-        if ch.lowercased() == "stable", let mainName = addon.mainChannelName, !mainName.isEmpty {
-            return mainName
+        .alert(
+            "Remove Channel?",
+            isPresented: Binding(
+                get: { channelPendingRemoval != nil },
+                set: { if !$0 { channelPendingRemoval = nil } }
+            ),
+            presenting: channelPendingRemoval
+        ) { ch in
+            Button("Remove Channel", role: .destructive) {
+                updateManager.removeChannel(ch, for: addon)
+                channelPendingRemoval = nil
+            }
+            Button("Cancel", role: .cancel) {
+                channelPendingRemoval = nil
+            }
+        } message: { ch in
+            Text("Remove channel '\(formatChannelDisplayName(ch, mainChannelName: addon.mainChannelName))' from \(addon.name)? You will return to \(formatChannelDisplayName("stable", mainChannelName: addon.mainChannelName)).")
         }
-        return ch.capitalized
     }
 
     @ViewBuilder
@@ -379,7 +403,7 @@ struct UpdatableAddonRow: View {
                     Button {
                         updateManager.setChannel(ch, for: addon)
                     } label: {
-                        let name = channelDisplayName(ch)
+                        let name = formatChannelDisplayName(ch, mainChannelName: addon.mainChannelName)
                         if ch.lowercased() == addon.activeChannel.lowercased() {
                             Label(name, systemImage: "checkmark")
                         } else {
@@ -387,8 +411,16 @@ struct UpdatableAddonRow: View {
                         }
                     }
                 }
+                if addon.updaterType == .skunkcrafts && addon.activeChannel.lowercased() != "stable" {
+                    Divider()
+                    Button(role: .destructive) {
+                        channelPendingRemoval = addon.activeChannel
+                    } label: {
+                        Label("Remove Channel...", systemImage: "trash")
+                    }
+                }
             } label: {
-                Label("Channel: \(channelDisplayName(addon.activeChannel))", systemImage: "arrow.triangle.branch")
+                Label("Channel: \(formatChannelDisplayName(addon.activeChannel, mainChannelName: addon.mainChannelName))", systemImage: "arrow.triangle.branch")
             }
             .disabled(addon.isUpdating)
         }
@@ -400,6 +432,8 @@ struct UpdatablePackRow: View {
     let pack: UpdateManager.UpdatablePack
     var isExpanded: Binding<Bool>
     var onShowReleaseNotes: ((UpdateManager.UpdatableAddon) -> Void)? = nil
+    @State private var channelPendingRemoval: String? = nil
+    @State private var missingMemberPendingInstall: SkunkCraftsPackMember? = nil
 
     var categoryColor: Color {
         switch pack.category {
@@ -481,18 +515,31 @@ struct UpdatablePackRow: View {
                             .background(Color.secondary.opacity(0.12))
                             .clipShape(Capsule())
 
+                        let missingCount = pack.missingMembers.count
+                        if missingCount > 0 {
+                            Text("\(missingCount) missing")
+                                .font(.caption2)
+                                .fontWeight(.semibold)
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.12))
+                                .clipShape(Capsule())
+                        }
+
                         let channel = pack.activeChannel.lowercased()
                         let isCustomMain = (channel == "stable" && pack.mainChannelName != nil && !pack.mainChannelName!.isEmpty)
                         if (channel != "stable" && channel != "release" && channel != "mixed" && !channel.isEmpty) || isCustomMain {
-                            let isBeta = (channel == "beta")
-                            let badgeText = isCustomMain ? pack.mainChannelName! : pack.activeChannel.uppercased()
+                            let badgeText = isCustomMain
+                                ? pack.mainChannelName!
+                                : formatChannelDisplayName(pack.activeChannel, mainChannelName: pack.mainChannelName)
                             Text(badgeText)
                                 .font(.caption2)
                                 .fontWeight(.bold)
-                                .foregroundStyle(isBeta ? .purple : .blue)
+                                .foregroundStyle(isCustomMain ? .blue : .purple)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background((isBeta ? Color.purple : Color.blue).opacity(0.15))
+                                .background((isCustomMain ? Color.blue : Color.purple).opacity(0.15))
                                 .clipShape(Capsule())
                         }
                     }
@@ -506,7 +553,7 @@ struct UpdatablePackRow: View {
                             let channelSuffix: String = {
                                 let ch = pack.activeChannel.lowercased()
                                 if ch != "stable" && ch != "release" && ch != "mixed" && !ch.isEmpty {
-                                    return " (\(pack.activeChannel.capitalized) Channel)"
+                                    return " (\(formatChannelDisplayName(pack.activeChannel, mainChannelName: pack.mainChannelName)) Channel)"
                                 } else if let mainName = pack.mainChannelName, !mainName.isEmpty {
                                     return " (\(mainName) Channel)"
                                 }
@@ -612,7 +659,18 @@ struct UpdatablePackRow: View {
                             categoryColor: categoryColor,
                             onShowReleaseNotes: onShowReleaseNotes
                         )
-                        if member.id != pack.members.last?.id {
+                        if member.id != pack.members.last?.id || !pack.missingMembers.isEmpty {
+                            Divider()
+                                .opacity(0.3)
+                                .padding(.leading, 34)
+                        }
+                    }
+
+                    ForEach(pack.missingMembers, id: \.memberId) { missing in
+                        UpdatableMissingPackMemberRow(member: missing) {
+                            missingMemberPendingInstall = missing
+                        }
+                        if missing.memberId != pack.missingMembers.last?.memberId {
                             Divider()
                                 .opacity(0.3)
                                 .padding(.leading, 34)
@@ -660,13 +718,42 @@ struct UpdatablePackRow: View {
                 }
             }
         }
-    }
-
-    private func channelDisplayName(_ ch: String) -> String {
-        if ch.lowercased() == "stable", let mainName = pack.mainChannelName, !mainName.isEmpty {
-            return mainName
+        .alert(
+            "Remove Channel?",
+            isPresented: Binding(
+                get: { channelPendingRemoval != nil },
+                set: { if !$0 { channelPendingRemoval = nil } }
+            ),
+            presenting: channelPendingRemoval
+        ) { ch in
+            Button("Remove Channel", role: .destructive) {
+                updateManager.removeChannel(ch, forPack: pack)
+                channelPendingRemoval = nil
+            }
+            Button("Cancel", role: .cancel) {
+                channelPendingRemoval = nil
+            }
+        } message: { ch in
+            Text("Remove channel '\(formatChannelDisplayName(ch, mainChannelName: pack.mainChannelName))' from all folders in \(pack.displayName)? They will return to \(formatChannelDisplayName("stable", mainChannelName: pack.mainChannelName)).")
         }
-        return ch.capitalized
+        .alert(
+            "Install Missing Pack Member?",
+            isPresented: Binding(
+                get: { missingMemberPendingInstall != nil },
+                set: { if !$0 { missingMemberPendingInstall = nil } }
+            ),
+            presenting: missingMemberPendingInstall
+        ) { decl in
+            Button("Create & Download") {
+                updateManager.installMissingPackMember(decl, in: pack)
+                missingMemberPendingInstall = nil
+            }
+            Button("Cancel", role: .cancel) {
+                missingMemberPendingInstall = nil
+            }
+        } message: { decl in
+            Text("Create the folder '\(decl.defaultFolder)' for member '\(decl.memberId)' and download its files into pack '\(pack.displayName)'?")
+        }
     }
 
     @ViewBuilder
@@ -678,7 +765,7 @@ struct UpdatablePackRow: View {
                     Button {
                         updateManager.setChannel(ch, forPack: pack)
                     } label: {
-                        let name = channelDisplayName(ch)
+                        let name = formatChannelDisplayName(ch, mainChannelName: pack.mainChannelName)
                         if ch.lowercased() == pack.activeChannel.lowercased() {
                             Label(name, systemImage: "checkmark")
                         } else {
@@ -686,12 +773,69 @@ struct UpdatablePackRow: View {
                         }
                     }
                 }
+                if pack.updaterType == .skunkcrafts && pack.activeChannel.lowercased() != "stable" && pack.activeChannel.lowercased() != "mixed" {
+                    Divider()
+                    Button(role: .destructive) {
+                        channelPendingRemoval = pack.activeChannel
+                    } label: {
+                        Label("Remove Channel...", systemImage: "trash")
+                    }
+                }
             } label: {
-                let current = pack.activeChannel.isEmpty || pack.activeChannel == "mixed" ? "Mixed" : channelDisplayName(pack.activeChannel)
+                let current = pack.activeChannel.isEmpty || pack.activeChannel == "mixed"
+                    ? "Mixed"
+                    : formatChannelDisplayName(pack.activeChannel, mainChannelName: pack.mainChannelName)
                 Label("Channel: \(current)", systemImage: "arrow.triangle.branch")
             }
             .disabled(pack.isUpdating)
         }
+    }
+}
+
+struct UpdatableMissingPackMemberRow: View {
+    let member: SkunkCraftsPackMember
+    let onInstall: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "folder.badge.plus")
+                .font(.callout)
+                .foregroundStyle(.orange)
+                .frame(width: 24, height: 24)
+                .background(Color.orange.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(member.memberId)
+                    .font(.callout)
+                    .fontWeight(.medium)
+
+                Text(member.defaultFolder)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                Text("Not installed")
+                    .font(.caption2)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.12))
+                    .clipShape(Capsule())
+
+                Button("Install...") {
+                    onInstall()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.mini)
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
 

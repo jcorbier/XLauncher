@@ -23,10 +23,32 @@
 import Foundation
 import zlib
 
-struct SkunkCraftsPackMember: Sendable, Equatable {
+struct SkunkCraftsPackMember: Sendable, Equatable, Hashable {
     let memberId: String
     let defaultFolder: String
     let depotURL: String
+}
+
+struct SkunkCraftsChannelInfo: Sendable, Equatable {
+    var name: String
+    var module: String
+    var zone: String
+    var isPublic: Bool
+}
+
+struct SkunkCraftsRemoteConfig: Sendable {
+    var name: String? = nil
+    var version: String? = nil
+    var module: String? = nil
+    var zone: String? = nil
+    var protocolLevel: Int? = nil
+    var manifestFileName: String? = nil
+    var isLocked: Bool = false
+    var mainName: String? = nil
+    var changelogPath: String? = nil
+    var readmePath: String? = nil
+    var packKeys: [String: String] = [:]
+    var publicChannels: [(name: String, url: String)] = []
 }
 
 struct SkunkCraftsCRCCacheEntry: Sendable, Equatable {
@@ -47,6 +69,7 @@ struct SkunkCraftsConfig: Sendable {
     var manifestFileName: String? = nil
     var activeChannel: String = "stable"
     var availableChannels: [String] = []
+    var channels: [SkunkCraftsChannelInfo] = []
     var changelogPath: String? = nil
     var readmePath: String? = nil
     var isDisabled: Bool = false
@@ -57,6 +80,12 @@ struct SkunkCraftsConfig: Sendable {
     var memberId: String? = nil
     var packName: String? = nil
     var packMembers: [SkunkCraftsPackMember] = []
+
+    var publicChannels: [SkunkCraftsChannelInfo] {
+        channels
+            .filter { $0.isPublic }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
 }
 
 struct SkunkCraftsFileItem: Sendable {
@@ -68,14 +97,89 @@ struct SkunkCraftsFileItem: Sendable {
 actor SkunkCraftsUpdaterService {
     static let shared = SkunkCraftsUpdaterService()
     private var fileManager: FileManager { .default }
-    private let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.urlCache = nil
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 300
-        return URLSession(configuration: config)
-    }()
+    private let session: URLSession
+
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            config.urlCache = nil
+            config.timeoutIntervalForRequest = 30
+            config.timeoutIntervalForResource = 300
+            // Present as a standard web browser (PUBLISHING.md §4 #6, client 4.1.1+)
+            config.httpAdditionalHeaders = [
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+            ]
+            self.session = URLSession(configuration: config)
+        }
+    }
+
+    // MARK: - Remote Config Parsing
+
+    nonisolated func parseRemoteConfigMetadata(from content: String) -> SkunkCraftsRemoteConfig {
+        var result = SkunkCraftsRemoteConfig()
+        let lines = content.components(separatedBy: .newlines)
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") { continue }
+
+            let parts: [String]
+            if trimmed.contains("|") {
+                parts = trimmed.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            } else if trimmed.contains("=") {
+                parts = trimmed.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            } else {
+                continue
+            }
+
+            guard parts.count >= 2 else { continue }
+            let rawKey = parts[0].trimmingCharacters(in: .whitespaces)
+            let key = rawKey.lowercased()
+            let val = parts[1].trimmingCharacters(in: .whitespaces)
+
+            if key == "name" {
+                result.name = val
+            } else if key == "version" || key == "build" {
+                result.version = val
+            } else if key == "module" || key == "url" || key == "base_url" {
+                result.module = val
+            } else if key == "zone" {
+                result.zone = val
+            } else if key == "protocol" {
+                if let p = Int(val), p >= 1 { result.protocolLevel = p }
+            } else if key == "manifest" {
+                result.manifestFileName = val
+            } else if key == "locked" {
+                result.isLocked = (val.lowercased() == "true" || val == "1")
+            } else if key == "main_name" {
+                let lowerVal = val.lowercased()
+                if !val.isEmpty && lowerVal != "stable" {
+                    result.mainName = val
+                }
+            } else if key == "changelog" {
+                result.changelogPath = val
+            } else if key == "readme" {
+                result.readmePath = val
+            } else if ["pack", "member", "pack_name", "pack_members"].contains(key) {
+                result.packKeys[key] = val
+            } else if key.hasPrefix("channel.") {
+                let rawSub = String(rawKey.dropFirst("channel.".count)).trimmingCharacters(in: .whitespaces)
+                let lowerSub = rawSub.lowercased()
+                if rawSub.isEmpty || lowerSub == "main" || lowerSub == "stable" ||
+                    lowerSub.hasSuffix(".module") || lowerSub.hasSuffix(".zone") || lowerSub.hasSuffix(".url") {
+                    continue
+                }
+                if !val.isEmpty {
+                    result.publicChannels.append((name: rawSub, url: val))
+                }
+            }
+        }
+
+        return result
+    }
 
     // MARK: - URL & CDN Zone Resolution
 
@@ -181,12 +285,260 @@ actor SkunkCraftsUpdaterService {
         return false
     }
 
+    nonisolated func normalizedDepotURL(module: String?, zone: String? = nil) -> String? {
+        resolveBaseURL(module: module, zone: zone)?.absoluteString.lowercased()
+    }
+
+    nonisolated func safeChannelFileStem(_ name: String) -> String {
+        var stem = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        while stem.contains("..") {
+            stem = stem.replacingOccurrences(of: "..", with: "_")
+        }
+        return stem.isEmpty ? "channel" : stem
+    }
+
+    nonisolated func activeChannelNameFromDisk(in folderURL: URL) -> String? {
+        let activeChannelCfg = folderURL.appendingPathComponent("skunkcrafts/channel.cfg")
+        guard let chData = try? String(contentsOf: activeChannelCfg, encoding: .utf8) else {
+            return nil
+        }
+        for chLine in chData.components(separatedBy: .newlines) {
+            let trimmed = chLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), !trimmed.hasPrefix(";") else { continue }
+            let chParts = trimmed.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if chParts.count >= 2 && chParts[0].trimmingCharacters(in: .whitespaces).lowercased() == "channel" {
+                let val = chParts[1].trimmingCharacters(in: .whitespaces)
+                return val.isEmpty ? nil : val
+            }
+        }
+        return nil
+    }
+
+    private nonisolated func parseStoredChannelFile(at fileURL: URL, defaultName: String) -> SkunkCraftsChannelInfo? {
+        guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { return nil }
+        var name = defaultName
+        var module: String? = nil
+        var zone: String = "custom"
+        var isPublic: Bool = false
+
+        for line in content.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), !trimmed.hasPrefix(";") else { continue }
+            let parts = trimmed.contains("|")
+                ? trimmed.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                : trimmed.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2 else { continue }
+            let k = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let v = parts[1].trimmingCharacters(in: .whitespaces)
+            if k == "channel" && !v.isEmpty {
+                name = v
+            } else if k == "module" || k == "url" || k == "base_url" {
+                module = v
+            } else if k == "zone" && !v.isEmpty {
+                zone = v
+            } else if k == "public" {
+                isPublic = (v.lowercased() == "true" || v == "1")
+            }
+        }
+
+        return SkunkCraftsChannelInfo(
+            name: name,
+            module: module ?? "",
+            zone: zone,
+            isPublic: isPublic
+        )
+    }
+
+    nonisolated func loadStoredChannels(in folderURL: URL) -> (
+        active: [(fileURL: URL, info: SkunkCraftsChannelInfo)],
+        removed: [(fileURL: URL, info: SkunkCraftsChannelInfo)],
+        withdrawn: [(fileURL: URL, info: SkunkCraftsChannelInfo)]
+    ) {
+        let channelsDir = folderURL.appendingPathComponent("skunkcrafts/channels")
+        guard let files = try? FileManager.default.contentsOfDirectory(atPath: channelsDir.path) else {
+            return ([], [], [])
+        }
+
+        var active: [(fileURL: URL, info: SkunkCraftsChannelInfo)] = []
+        var removed: [(fileURL: URL, info: SkunkCraftsChannelInfo)] = []
+        var withdrawn: [(fileURL: URL, info: SkunkCraftsChannelInfo)] = []
+
+        for file in files.sorted() {
+            let lower = file.lowercased()
+            let fileURL = channelsDir.appendingPathComponent(file)
+            if lower.hasSuffix(".cfg") {
+                let stem = String(file.dropLast(".cfg".count))
+                if let info = parseStoredChannelFile(at: fileURL, defaultName: stem) {
+                    active.append((fileURL, info))
+                }
+            } else if lower.hasSuffix(".cfg.removed") {
+                let stem = String(file.dropLast(".cfg.removed".count))
+                if let info = parseStoredChannelFile(at: fileURL, defaultName: stem) {
+                    removed.append((fileURL, info))
+                }
+            } else if lower.hasSuffix(".cfg.withdrawn") {
+                let stem = String(file.dropLast(".cfg.withdrawn".count))
+                if let info = parseStoredChannelFile(at: fileURL, defaultName: stem) {
+                    withdrawn.append((fileURL, info))
+                }
+            }
+        }
+
+        return (active, removed, withdrawn)
+    }
+
+    private nonisolated func writeStoredChannel(_ info: SkunkCraftsChannelInfo, to fileURL: URL) {
+        var content = "channel|\(info.name)\nmodule|\(info.module)\nzone|\(info.zone)\n"
+        if info.isPublic {
+            content += "public|true\n"
+        }
+        try? content.write(to: fileURL, atomically: true, encoding: .utf8)
+    }
+
     nonisolated func setChannel(_ channelName: String, in folderURL: URL) {
         let skunkDir = folderURL.appendingPathComponent("skunkcrafts")
         try? FileManager.default.createDirectory(at: skunkDir, withIntermediateDirectories: true)
         let channelCfgURL = skunkDir.appendingPathComponent("channel.cfg")
-        let content = "channel|\(channelName)\n"
+        let normalized = channelName.lowercased() == "stable" ? "stable" : channelName
+        let content = "channel|\(normalized)\n"
         try? content.write(to: channelCfgURL, atomically: true, encoding: .utf8)
+    }
+
+    nonisolated func removeChannel(_ channelName: String, in folderURL: URL) {
+        let stored = loadStoredChannels(in: folderURL)
+        let fm = FileManager.default
+        let targetLower = channelName.lowercased()
+
+        for entry in stored.active where entry.info.name.lowercased() == targetLower {
+            let removedURL = URL(fileURLWithPath: entry.fileURL.path + ".removed")
+            try? fm.removeItem(at: removedURL)
+            try? fm.moveItem(at: entry.fileURL, to: removedURL)
+        }
+
+        if let current = activeChannelNameFromDisk(in: folderURL), current.lowercased() == targetLower {
+            setChannel("stable", in: folderURL)
+        }
+    }
+
+    nonisolated func syncPublicChannels(
+        _ declared: [(name: String, url: String)],
+        in folderURL: URL,
+        isProductionDepot: Bool,
+        productionBaseURL: String?
+    ) {
+        let fm = FileManager.default
+        let channelsDir = folderURL.appendingPathComponent("skunkcrafts/channels")
+        var stored = loadStoredChannels(in: folderURL)
+
+        if !declared.isEmpty {
+            try? fm.createDirectory(at: channelsDir, withIntermediateDirectories: true)
+        }
+
+        let currentActiveName = activeChannelNameFromDisk(in: folderURL) ?? "stable"
+        var matchedActiveURLs = Set<URL>()
+
+        for (rawName, rawURL) in declared {
+            let name = rawName.trimmingCharacters(in: .whitespaces)
+            let lower = name.lowercased()
+            if name.isEmpty || lower == "main" || lower == "stable" ||
+                lower.hasSuffix(".module") || lower.hasSuffix(".zone") || lower.hasSuffix(".url") {
+                continue
+            }
+            guard let normURL = normalizedDepotURL(module: rawURL, zone: "custom") else { continue }
+            if let prodURL = productionBaseURL, normURL == prodURL {
+                continue
+            }
+
+            // Never re-offer a channel the user explicitly removed (§2.6)
+            let isRemoved = stored.removed.contains { entry in
+                entry.info.name.lowercased() == lower ||
+                normalizedDepotURL(module: entry.info.module, zone: entry.info.zone) == normURL
+            }
+            if isRemoved {
+                continue
+            }
+
+            // A tester who already follows the same depot through a private channel keeps that channel (§2.6)
+            if stored.active.contains(where: {
+                !$0.info.isPublic && normalizedDepotURL(module: $0.info.module, zone: $0.info.zone) == normURL
+            }) {
+                continue
+            }
+
+            // Match existing public channel by normalized URL (detects rename)
+            if let existingIdx = stored.active.firstIndex(where: {
+                $0.info.isPublic && normalizedDepotURL(module: $0.info.module, zone: $0.info.zone) == normURL
+            }) {
+                let existing = stored.active[existingIdx]
+                matchedActiveURLs.insert(existing.fileURL)
+
+                if existing.info.name != name {
+                    let targetURL = channelsDir.appendingPathComponent("\(safeChannelFileStem(name)).cfg")
+                    let updatedInfo = SkunkCraftsChannelInfo(name: name, module: rawURL, zone: "custom", isPublic: true)
+                    writeStoredChannel(updatedInfo, to: targetURL)
+                    if existing.fileURL != targetURL {
+                        try? fm.removeItem(at: existing.fileURL)
+                        matchedActiveURLs.insert(targetURL)
+                    }
+                    stored.active[existingIdx] = (targetURL, updatedInfo)
+
+                    if currentActiveName.lowercased() == existing.info.name.lowercased() {
+                        setChannel(name, in: folderURL)
+                    }
+                }
+                continue
+            }
+
+            // Match existing public channel by name (detects depot URL move, for followers too)
+            if let existingIdx = stored.active.firstIndex(where: {
+                $0.info.isPublic && $0.info.name.lowercased() == lower
+            }) {
+                let existing = stored.active[existingIdx]
+                matchedActiveURLs.insert(existing.fileURL)
+                let updatedInfo = SkunkCraftsChannelInfo(name: name, module: rawURL, zone: "custom", isPublic: true)
+                let targetURL = channelsDir.appendingPathComponent("\(safeChannelFileStem(name)).cfg")
+                writeStoredChannel(updatedInfo, to: targetURL)
+                if existing.fileURL != targetURL {
+                    try? fm.removeItem(at: existing.fileURL)
+                    matchedActiveURLs.insert(targetURL)
+                }
+                stored.active[existingIdx] = (targetURL, updatedInfo)
+                continue
+            }
+
+            // Also avoid clobbering a private channel with the exact same name
+            if stored.active.contains(where: { !$0.info.isPublic && $0.info.name.lowercased() == lower }) {
+                continue
+            }
+
+            // Brand-new public channel: add without switching active channel (user stays on Main)
+            let targetURL = channelsDir.appendingPathComponent("\(safeChannelFileStem(name)).cfg")
+            let withdrawnURL = URL(fileURLWithPath: targetURL.path + ".withdrawn")
+            if fm.fileExists(atPath: withdrawnURL.path) {
+                try? fm.removeItem(at: withdrawnURL)
+            }
+            let newInfo = SkunkCraftsChannelInfo(name: name, module: rawURL, zone: "custom", isPublic: true)
+            writeStoredChannel(newInfo, to: targetURL)
+            matchedActiveURLs.insert(targetURL)
+            stored.active.append((targetURL, newInfo))
+        }
+
+        // Only the production depot's configuration can withdraw a public channel (§2.6)
+        if isProductionDepot {
+            let activeFollowed = (activeChannelNameFromDisk(in: folderURL) ?? "stable").lowercased()
+            for entry in stored.active where entry.info.isPublic && !matchedActiveURLs.contains(entry.fileURL) {
+                // Keep for users currently following it until they go back to Main (§2.6)
+                if entry.info.name.lowercased() == activeFollowed {
+                    continue
+                }
+                let withdrawnURL = URL(fileURLWithPath: entry.fileURL.path + ".withdrawn")
+                try? fm.removeItem(at: withdrawnURL)
+                try? fm.moveItem(at: entry.fileURL, to: withdrawnURL)
+            }
+        }
     }
 
     nonisolated func absorbBetaFiles(in folderURL: URL) {
@@ -197,12 +549,20 @@ actor SkunkCraftsUpdaterService {
         }
         guard !betaFiles.isEmpty else { return }
 
+        // Read production URL from local skunkcrafts_updater.cfg if available (§2.4 Rule 1)
+        var productionNormURL: String? = nil
+        let mainCfgURL = folderURL.appendingPathComponent("skunkcrafts_updater.cfg")
+        if let mainContent = try? String(contentsOf: mainCfgURL, encoding: .utf8) {
+            let remote = parseRemoteConfigMetadata(from: mainContent)
+            productionNormURL = normalizedDepotURL(module: remote.module, zone: remote.zone)
+        }
+
         let channelsDir = folderURL.appendingPathComponent("skunkcrafts/channels")
         try? FileManager.default.createDirectory(at: channelsDir, withIntermediateDirectories: true)
         let channelCfgURL = folderURL.appendingPathComponent("skunkcrafts/channel.cfg")
-        let hasActiveCfg = FileManager.default.fileExists(atPath: channelCfgURL.path)
+        var hasActiveCfg = FileManager.default.fileExists(atPath: channelCfgURL.path)
 
-        for file in betaFiles {
+        for file in betaFiles.sorted() {
             let fileURL = folderURL.appendingPathComponent(file)
             guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
             var chModule: String? = nil
@@ -213,13 +573,16 @@ actor SkunkCraftsUpdaterService {
             let lines = content.components(separatedBy: .newlines)
             for line in lines {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
-                let parts = trimmed.contains("|") ? trimmed.components(separatedBy: "|") : trimmed.components(separatedBy: "=")
+                if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") { continue }
+                let parts = trimmed.contains("|")
+                    ? trimmed.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                    : trimmed.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
                 guard parts.count >= 2 else { continue }
                 let k = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
                 let v = parts[1].trimmingCharacters(in: .whitespaces)
                 if k == "module" || k == "url" || k == "base_url" {
                     chModule = v
-                } else if k == "zone" {
+                } else if k == "zone" && !v.isEmpty {
                     chZone = v
                 } else if k == "channel" {
                     chName = v
@@ -233,23 +596,83 @@ actor SkunkCraftsUpdaterService {
                 continue
             }
 
-            let effectiveName: String
-            if let customName = chName, !customName.isEmpty {
-                effectiveName = customName
-            } else {
-                let baseWithoutPrefix = String(file.dropFirst("skunkcrafts_updater_beta".count))
-                var stem = String(baseWithoutPrefix.dropLast(".cfg".count))
-                if stem.hasPrefix("_") { stem.removeFirst() }
-                effectiveName = stem.isEmpty ? "beta" : stem
+            let newNormURL = normalizedDepotURL(module: mod, zone: chZone)
+
+            // §2.4 Rule 1: A file pointing at production depot adds nothing.
+            if let prodURL = productionNormURL, let newURL = newNormURL, newURL == prodURL {
+                try? FileManager.default.removeItem(at: fileURL)
+                continue
             }
 
-            let targetChannelURL = channelsDir.appendingPathComponent("\(effectiveName).cfg")
-            let channelContent = "channel|\(effectiveName)\nmodule|\(mod)\nzone|\(chZone)\n"
-            try? channelContent.write(to: targetChannelURL, atomically: true, encoding: .utf8)
+            let baseWithoutPrefix = String(file.dropFirst("skunkcrafts_updater_beta".count))
+            var stem = String(baseWithoutPrefix.dropLast(".cfg".count))
+            if stem.hasPrefix("_") { stem.removeFirst() }
+            let defaultName = stem.isEmpty ? "beta" : stem
+            let hasExplicitChannelName = (chName != nil && !chName!.trimmingCharacters(in: .whitespaces).isEmpty)
+            let effectiveName = hasExplicitChannelName ? chName!.trimmingCharacters(in: .whitespaces) : defaultName
+
+            let stored = loadStoredChannels(in: folderURL)
+
+            // §2.4 Rule 2 & 4.2.10: Existing channel already following the same depot URL
+            if let newURL = newNormURL,
+               let existingSameURL = stored.active.first(where: { normalizedDepotURL(module: $0.info.module, zone: $0.info.zone) == newURL }) {
+                if hasExplicitChannelName && existingSameURL.info.name != effectiveName {
+                    let targetURL = channelsDir.appendingPathComponent("\(safeChannelFileStem(effectiveName)).cfg")
+                    let updated = SkunkCraftsChannelInfo(
+                        name: effectiveName,
+                        module: existingSameURL.info.module.isEmpty ? mod : existingSameURL.info.module,
+                        zone: existingSameURL.info.zone.isEmpty ? chZone : existingSameURL.info.zone,
+                        isPublic: existingSameURL.info.isPublic
+                    )
+                    writeStoredChannel(updated, to: targetURL)
+                    if existingSameURL.fileURL != targetURL {
+                        try? FileManager.default.removeItem(at: existingSameURL.fileURL)
+                    }
+                    if let currentActive = activeChannelNameFromDisk(in: folderURL),
+                       currentActive.lowercased() == existingSameURL.info.name.lowercased() {
+                        setChannel(effectiveName, in: folderURL)
+                    }
+                }
+                // Never modify active channel choice for an existing channel (client 4.2.10)
+                try? FileManager.default.removeItem(at: fileURL)
+                continue
+            }
+
+            // §2.4 Rule 3 & 4.2.10: Existing channel matching effectiveName or defaultName -> move URL & rename if needed
+            if let existingSameName = stored.active.first(where: {
+                $0.info.name.lowercased() == effectiveName.lowercased() ||
+                $0.info.name.lowercased() == defaultName.lowercased()
+            }) {
+                let targetURL = channelsDir.appendingPathComponent("\(safeChannelFileStem(effectiveName)).cfg")
+                let updated = SkunkCraftsChannelInfo(
+                    name: effectiveName,
+                    module: mod,
+                    zone: chZone,
+                    isPublic: existingSameName.info.isPublic
+                )
+                writeStoredChannel(updated, to: targetURL)
+                if existingSameName.fileURL != targetURL {
+                    try? FileManager.default.removeItem(at: existingSameName.fileURL)
+                }
+                if let currentActive = activeChannelNameFromDisk(in: folderURL),
+                   currentActive.lowercased() == existingSameName.info.name.lowercased(),
+                   existingSameName.info.name != effectiveName {
+                    setChannel(effectiveName, in: folderURL)
+                }
+                // Never override user's current channel choice (client 4.2.10)
+                try? FileManager.default.removeItem(at: fileURL)
+                continue
+            }
+
+            // §2.4 Rule 4 & 4.2.10: Brand-new channel
+            let targetChannelURL = channelsDir.appendingPathComponent("\(safeChannelFileStem(effectiveName)).cfg")
+            let newInfo = SkunkCraftsChannelInfo(name: effectiveName, module: mod, zone: chZone, isPublic: false)
+            writeStoredChannel(newInfo, to: targetChannelURL)
 
             if !hasActiveCfg && chEnabled {
                 let act = "channel|\(effectiveName)\n"
                 try? act.write(to: channelCfgURL, atomically: true, encoding: .utf8)
+                hasActiveCfg = true
             }
 
             try? FileManager.default.removeItem(at: fileURL)
@@ -258,22 +681,11 @@ actor SkunkCraftsUpdaterService {
 
     nonisolated func resolveChannel(channelName: String, in folderURL: URL) -> (module: String?, zone: String?)? {
         if channelName.lowercased() == "stable" { return nil }
-        let channelCfgURL = folderURL.appendingPathComponent("skunkcrafts/channels/\(channelName).cfg")
-        guard let content = try? String(contentsOf: channelCfgURL, encoding: .utf8) else {
-            return nil
+        let stored = loadStoredChannels(in: folderURL)
+        if let match = stored.active.first(where: { $0.info.name.lowercased() == channelName.lowercased() }) {
+            return (match.info.module.isEmpty ? nil : match.info.module, match.info.zone)
         }
-        var mod: String? = nil
-        var zone: String? = "custom"
-        for line in content.components(separatedBy: .newlines) {
-            let parts = line.split(separator: "|", maxSplits: 1).map(String.init)
-            if parts.count >= 2 {
-                let k = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = parts[1].trimmingCharacters(in: .whitespaces)
-                if k == "module" || k == "url" { mod = v }
-                else if k == "zone" { zone = v }
-            }
-        }
-        return (mod, zone)
+        return nil
     }
 
     // MARK: - Packs (Part 5)
@@ -397,7 +809,10 @@ actor SkunkCraftsUpdaterService {
         remoteZone: String?,
         mainName: String?,
         packKeys: [String: String] = [:],
-        isStable: Bool
+        isStable: Bool,
+        clearMainName: Bool = false,
+        changelogPath: String? = nil,
+        readmePath: String? = nil
     ) throws {
         var updates: [String: String] = [:]
         if let remoteName, !remoteName.isEmpty { updates["name"] = remoteName }
@@ -409,9 +824,17 @@ actor SkunkCraftsUpdaterService {
         if let mainName, !mainName.isEmpty, mainName.lowercased() != "stable" {
             updates["main_name"] = mainName
         }
+        if let changelogPath, !changelogPath.isEmpty {
+            updates["changelog"] = changelogPath
+        }
+        if let readmePath, !readmePath.isEmpty {
+            updates["readme"] = readmePath
+        }
         for (k, v) in packKeys {
             updates[k] = v
         }
+
+        let keysToRemove: Set<String> = (clearMainName && updates["main_name"] == nil) ? ["main_name"] : []
 
         guard let existingContent = try? String(contentsOf: url, encoding: .utf8) else {
             var newContent = ""
@@ -432,9 +855,14 @@ actor SkunkCraftsUpdaterService {
                 updatedLines.append(line)
                 continue
             }
-            let parts = trimmed.contains("|") ? trimmed.components(separatedBy: "|") : trimmed.components(separatedBy: "=")
+            let parts = trimmed.contains("|")
+                ? trimmed.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                : trimmed.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             if parts.count >= 2 {
                 let key = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+                if keysToRemove.contains(key) {
+                    continue
+                }
                 if let newVal = updates[key] {
                     updatedLines.append("\(key)|\(newVal)")
                     appliedKeys.insert(key)
@@ -529,8 +957,11 @@ actor SkunkCraftsUpdaterService {
         var memberId: String? = nil
         var packName: String? = nil
         var packMembers: [SkunkCraftsPackMember] = []
-        var channelModules: [String: String] = [:]
-        var channelZones: [String: String] = [:]
+
+        var localChannelNames: [String: String] = [:]
+        var localChannelModules: [String: String] = [:]
+        var localChannelZones: [String: String] = [:]
+        var localChannelPublic: [String: Bool] = [:]
 
         let lines = content.components(separatedBy: .newlines)
         for line in lines {
@@ -539,15 +970,16 @@ actor SkunkCraftsUpdaterService {
 
             let parts: [String]
             if trimmed.contains("|") {
-                parts = trimmed.components(separatedBy: "|")
+                parts = trimmed.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             } else if trimmed.contains("=") {
-                parts = trimmed.components(separatedBy: "=")
+                parts = trimmed.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             } else {
                 continue
             }
 
             guard parts.count >= 2 else { continue }
-            let key = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let rawKey = parts[0].trimmingCharacters(in: .whitespaces)
+            let key = rawKey.lowercased()
             let val = parts[1].trimmingCharacters(in: .whitespaces)
 
             if key == "name" {
@@ -566,7 +998,7 @@ actor SkunkCraftsUpdaterService {
             } else if key == "manifest" {
                 manifestFileName = val
             } else if key == "channel" {
-                activeChannel = val.lowercased()
+                activeChannel = val.lowercased() == "stable" ? "stable" : val
             } else if key == "changelog" {
                 changelogPath = val
             } else if key == "readme" {
@@ -578,7 +1010,7 @@ actor SkunkCraftsUpdaterService {
             } else if key == "liveries" {
                 liveriesEnabled = (val.lowercased() != "false" && val != "0")
             } else if key == "main_name" {
-                if val.lowercased() != "stable" {
+                if !val.isEmpty && val.lowercased() != "stable" {
                     mainName = val
                 }
             } else if key == "pack" {
@@ -590,21 +1022,29 @@ actor SkunkCraftsUpdaterService {
             } else if key == "pack_members" {
                 packMembers = parsePackMembers(val)
             } else if key.hasPrefix("channel.") {
-                let sub = String(key.dropFirst("channel.".count))
-                let subParts = sub.components(separatedBy: ".")
-                if subParts.count == 1 {
-                    let ch = subParts[0]
-                    if ch.lowercased() != "stable" && ch.lowercased() != "main" && !ch.hasSuffix(".module") && !ch.hasSuffix(".zone") {
-                        channelModules[ch] = val
+                let rawSub = String(rawKey.dropFirst("channel.".count)).trimmingCharacters(in: .whitespaces)
+                let lowerSub = rawSub.lowercased()
+                if lowerSub.hasSuffix(".module") || lowerSub.hasSuffix(".url") {
+                    let suffixLen = lowerSub.hasSuffix(".module") ? ".module".count : ".url".count
+                    let chName = String(rawSub.dropLast(suffixLen)).trimmingCharacters(in: .whitespaces)
+                    let chLower = chName.lowercased()
+                    if !chName.isEmpty && chLower != "main" && chLower != "stable" {
+                        localChannelNames[chLower] = localChannelNames[chLower] ?? chName
+                        localChannelModules[chLower] = val
+                        localChannelPublic[chLower] = localChannelPublic[chLower] ?? false
                     }
-                } else if subParts.count >= 2 {
-                    let chName = subParts[0]
-                    let prop = subParts[1]
-                    if prop == "module" || prop == "url" {
-                        channelModules[chName] = val
-                    } else if prop == "zone" {
-                        channelZones[chName] = val
+                } else if lowerSub.hasSuffix(".zone") {
+                    let chName = String(rawSub.dropLast(".zone".count)).trimmingCharacters(in: .whitespaces)
+                    let chLower = chName.lowercased()
+                    if !chName.isEmpty && chLower != "main" && chLower != "stable" {
+                        localChannelNames[chLower] = localChannelNames[chLower] ?? chName
+                        localChannelZones[chLower] = val
                     }
+                } else if !rawSub.isEmpty && lowerSub != "main" && lowerSub != "stable" {
+                    // 4.2.0 public channel declaration: channel.<name>|<URL>
+                    localChannelNames[lowerSub] = rawSub
+                    localChannelModules[lowerSub] = val
+                    localChannelPublic[lowerSub] = true
                 }
             }
         }
@@ -615,79 +1055,101 @@ actor SkunkCraftsUpdaterService {
         // Absorb any legacy or tester beta files at the root into skunkcrafts/channels/
         absorbBetaFiles(in: folderURL)
 
-        // Discover available channels
-        var availableChannels = Set<String>(["stable"])
-        for ch in channelModules.keys {
-            availableChannels.insert(ch)
+        let stored = loadStoredChannels(in: folderURL)
+        var channelsByLower: [String: SkunkCraftsChannelInfo] = [:]
+
+        // Local cfg channel declarations (filtered against removed channels)
+        for (lower, displayName) in localChannelNames {
+            let mod = localChannelModules[lower] ?? ""
+            let z = localChannelZones[lower] ?? "custom"
+            let normURL = normalizedDepotURL(module: mod, zone: z)
+            let isRemoved = stored.removed.contains { entry in
+                entry.info.name.lowercased() == lower ||
+                (normURL != nil && normalizedDepotURL(module: entry.info.module, zone: entry.info.zone) == normURL)
+            }
+            if isRemoved { continue }
+
+            channelsByLower[lower] = SkunkCraftsChannelInfo(
+                name: displayName,
+                module: mod,
+                zone: z,
+                isPublic: localChannelPublic[lower] ?? false
+            )
         }
 
-        // Check skunkcrafts/channels/
-        let channelsDir = folderURL.appendingPathComponent("skunkcrafts/channels")
-        if let channelFiles = try? FileManager.default.contentsOfDirectory(atPath: channelsDir.path) {
-            for file in channelFiles where file.lowercased().hasSuffix(".cfg") {
-                let chName = String(file.dropLast(".cfg".count)).lowercased()
-                availableChannels.insert(chName)
-                let chFileURL = channelsDir.appendingPathComponent(file)
-                if let chContent = try? String(contentsOf: chFileURL, encoding: .utf8) {
-                    for chLine in chContent.components(separatedBy: .newlines) {
-                        let chParts = chLine.components(separatedBy: "|")
-                        if chParts.count >= 2 {
-                            let k = chParts[0].trimmingCharacters(in: .whitespaces).lowercased()
-                            let v = chParts[1].trimmingCharacters(in: .whitespaces)
-                            if k == "module" || k == "url" {
-                                channelModules[chName] = v
-                            } else if k == "zone" {
-                                channelZones[chName] = v
-                            }
-                        }
-                    }
-                }
-            }
+        // Stored skunkcrafts/channels/*.cfg entries
+        for entry in stored.active {
+            let lower = entry.info.name.lowercased()
+            channelsByLower[lower] = entry.info
         }
 
         // Check for legacy beta files at the root (fallback if any remain)
         let betaCfgURL = folderURL.appendingPathComponent("skunkcrafts_updater_beta.cfg")
         if FileManager.default.fileExists(atPath: betaCfgURL.path) {
-            availableChannels.insert("beta")
-            if channelModules["beta"] == nil, let betaContent = try? String(contentsOf: betaCfgURL, encoding: .utf8) {
+            var betaMod = channelsByLower["beta"]?.module ?? ""
+            if betaMod.isEmpty, let betaContent = try? String(contentsOf: betaCfgURL, encoding: .utf8) {
                 for bLine in betaContent.components(separatedBy: .newlines) {
-                    let bParts = bLine.components(separatedBy: "|")
+                    let bParts = bLine.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
                     if bParts.count >= 2 {
                         let k = bParts[0].trimmingCharacters(in: .whitespaces).lowercased()
                         let v = bParts[1].trimmingCharacters(in: .whitespaces)
                         if k == "url" || k == "module" || k == "base_url" {
-                            channelModules["beta"] = v
+                            betaMod = v
                         }
                     }
                 }
             }
-        }
-
-        // Check skunkcrafts/channel.cfg for active channel override
-        let activeChannelCfg = folderURL.appendingPathComponent("skunkcrafts/channel.cfg")
-        if let chData = try? String(contentsOf: activeChannelCfg, encoding: .utf8) {
-            for chLine in chData.components(separatedBy: .newlines) {
-                let chParts = chLine.components(separatedBy: "|")
-                if chParts.count >= 2 && chParts[0].trimmingCharacters(in: .whitespaces).lowercased() == "channel" {
-                    activeChannel = chParts[1].trimmingCharacters(in: .whitespaces).lowercased()
-                    availableChannels.insert(activeChannel)
-                    break
-                }
+            if channelsByLower["beta"] == nil {
+                channelsByLower["beta"] = SkunkCraftsChannelInfo(name: "beta", module: betaMod, zone: "custom", isPublic: false)
+            } else if !betaMod.isEmpty && channelsByLower["beta"]?.module.isEmpty == true {
+                channelsByLower["beta"]?.module = betaMod
             }
         }
 
-        if let override = overrideChannel, !override.isEmpty {
-            activeChannel = override.lowercased()
-            availableChannels.insert(activeChannel)
+        // Check skunkcrafts/channel.cfg for active channel override
+        if let diskActive = activeChannelNameFromDisk(in: folderURL) {
+            activeChannel = diskActive.lowercased() == "stable" ? "stable" : diskActive
         }
 
-        let isBeta = url.lastPathComponent.lowercased().contains("beta") || activeChannel.contains("beta")
+        if let override = overrideChannel?.trimmingCharacters(in: .whitespaces), !override.isEmpty {
+            activeChannel = override.lowercased() == "stable" ? "stable" : override
+        }
+
+        let activeLower = activeChannel.lowercased()
+        if activeLower == "stable" {
+            activeChannel = "stable"
+        } else if let matched = channelsByLower[activeLower] {
+            activeChannel = matched.name
+        }
+
+        var availableSet: [String: String] = ["stable": "stable"]
+        for (lower, info) in channelsByLower {
+            availableSet[lower] = info.name
+        }
+        if activeLower != "stable" && availableSet[activeLower] == nil {
+            availableSet[activeLower] = activeChannel
+        }
+
+        // 4.2.11: main_name cannot be "stable" nor match one of the user's channels (§2.7)
+        if let mn = mainName {
+            let mnLower = mn.lowercased()
+            if mnLower == "stable" || availableSet[mnLower] != nil {
+                mainName = nil
+            }
+        }
+
+        let isBeta = url.lastPathComponent.lowercased().contains("beta") || activeLower.contains("beta")
 
         // If non-stable active channel is selected and has custom module/zone, override
-        if activeChannel != "stable" {
-            if let chModule = channelModules[activeChannel] {
-                remoteURL = chModule
-                baseURL = chModule
+        if activeLower != "stable" {
+            if let ch = channelsByLower[activeLower] {
+                if !ch.module.isEmpty {
+                    remoteURL = ch.module
+                    baseURL = ch.module
+                }
+                if !ch.zone.isEmpty {
+                    zone = ch.zone
+                }
             } else if let ch = resolveChannel(channelName: activeChannel, in: folderURL) {
                 if let m = ch.module {
                     remoteURL = m
@@ -697,17 +1159,18 @@ actor SkunkCraftsUpdaterService {
                     zone = z
                 }
             }
-            if let chZone = channelZones[activeChannel] {
-                zone = chZone
-            }
         }
 
         let resolvedBase = resolveBaseURL(module: baseURL ?? remoteURL, zone: zone)
 
-        let sortedChannels = availableChannels.sorted { a, b in
+        let sortedChannels = availableSet.values.sorted { a, b in
             if a.lowercased() == "stable" { return true }
             if b.lowercased() == "stable" { return false }
             return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+        }
+
+        let sortedChannelInfos = channelsByLower.values.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
 
         return SkunkCraftsConfig(
@@ -722,6 +1185,7 @@ actor SkunkCraftsUpdaterService {
             manifestFileName: manifestFileName,
             activeChannel: activeChannel,
             availableChannels: sortedChannels,
+            channels: sortedChannelInfos,
             changelogPath: changelogPath,
             readmePath: readmePath,
             isDisabled: isDisabled,
@@ -1021,28 +1485,128 @@ actor SkunkCraftsUpdaterService {
         return UInt32(crc)
     }
 
+    private func resolveInitialDepotURL(for config: SkunkCraftsConfig, in folderURL: URL) -> URL? {
+        var effectiveBaseURLString = config.baseURL ?? config.remoteManifestURL
+        var effectiveZone = config.zone
+
+        if config.activeChannel.lowercased() != "stable" {
+            if let ch = resolveChannel(channelName: config.activeChannel, in: folderURL) {
+                if let m = ch.module { effectiveBaseURLString = m }
+                if let z = ch.zone { effectiveZone = z }
+            } else if let ch = config.channels.first(where: { $0.name.lowercased() == config.activeChannel.lowercased() }) {
+                if !ch.module.isEmpty { effectiveBaseURLString = ch.module }
+                if !ch.zone.isEmpty { effectiveZone = ch.zone }
+            }
+        }
+
+        return resolveBaseURL(module: effectiveBaseURLString, zone: effectiveZone)
+    }
+
+    private func productionNormalizedURL(in folderURL: URL, fallbackURL: URL?, isProductionDepot: Bool) -> String? {
+        let localCfgURL = folderURL.appendingPathComponent("skunkcrafts_updater.cfg")
+        if let localContent = try? String(contentsOf: localCfgURL, encoding: .utf8) {
+            let localMeta = parseRemoteConfigMetadata(from: localContent)
+            if let norm = normalizedDepotURL(module: localMeta.module, zone: localMeta.zone) {
+                return norm
+            }
+        }
+        if isProductionDepot {
+            return fallbackURL?.absoluteString.lowercased()
+        }
+        return nil
+    }
+
+    private func fetchRemoteConfigWith404Fallback(
+        baseURL: URL,
+        config: SkunkCraftsConfig,
+        logHandler: @Sendable @escaping @MainActor (String) -> Void
+    ) async throws -> (content: String, effectiveBaseURL: URL, usedFallbackChannel: String?) {
+        let remoteConfigURL = baseURL.appendingPathComponent("skunkcrafts_updater.cfg")
+        let timestamp = "\(Int(Date().timeIntervalSince1970))"
+
+        do {
+            let content = try await fetchTextContent(from: remoteConfigURL, queryParam: ("t", timestamp))
+            return (content, baseURL, nil)
+        } catch let error as URLError where error.code == .fileDoesNotExist {
+            // Client 4.2.3+ fallback: ONLY when on Main ("stable") and main depot returned HTTP 404
+            guard config.activeChannel.lowercased() == "stable" else {
+                throw error
+            }
+            for publicChannel in config.publicChannels {
+                guard let fallbackURL = resolveBaseURL(module: publicChannel.module, zone: publicChannel.zone) else {
+                    continue
+                }
+                await logHandler("[SkunkCrafts] Main depot has no release yet (HTTP 404); checking public channel '\(publicChannel.name)'")
+                let fallbackContent = try await fetchTextContent(
+                    from: fallbackURL.appendingPathComponent("skunkcrafts_updater.cfg"),
+                    queryParam: ("t", timestamp)
+                )
+                return (fallbackContent, fallbackURL, publicChannel.name)
+            }
+            throw error
+        }
+    }
+
+    private func fetchManifestItems(
+        from baseURL: URL,
+        protocolLevel: Int,
+        manifestName: String?,
+        versionQuery: (key: String, value: String)?,
+        includeSizes: Bool,
+        logHandler: (@Sendable @MainActor (String) -> Void)? = nil
+    ) async -> [SkunkCraftsFileItem] {
+        var manifestItems: [SkunkCraftsFileItem] = []
+
+        if protocolLevel >= 2 {
+            let name = manifestName ?? "skunkcrafts_updater_manifest.txt"
+            let manifestURL = baseURL.appendingPathComponent(name)
+            if let manifestText = try? await fetchTextContent(from: manifestURL, queryParam: versionQuery) {
+                manifestItems = parseManifest(content: manifestText)
+                if let logHandler {
+                    await logHandler("[SkunkCrafts] Fetched \(name) (\(manifestItems.count) entries, protocol 2)")
+                }
+            }
+        } else {
+            let whitelistURL = baseURL.appendingPathComponent("skunkcrafts_updater_whitelist.txt")
+            if let whitelistText = try? await fetchTextContent(from: whitelistURL, queryParam: versionQuery) {
+                manifestItems = parseWhitelist(content: whitelistText)
+                if let logHandler {
+                    await logHandler("[SkunkCrafts] Fetched skunkcrafts_updater_whitelist.txt (\(manifestItems.count) entries, protocol 1)")
+                }
+            }
+            if includeSizes {
+                let sizesURL = baseURL.appendingPathComponent("skunkcrafts_updater_sizeslist.txt")
+                if let sizesText = try? await fetchTextContent(from: sizesURL, queryParam: versionQuery) {
+                    let sizes = parseSizesList(content: sizesText)
+                    manifestItems = manifestItems.map { item in
+                        if let s = sizes[item.relativePath] {
+                            return SkunkCraftsFileItem(relativePath: item.relativePath, expectedCRC: item.expectedCRC, expectedSize: s)
+                        }
+                        return item
+                    }
+                    if let logHandler {
+                        await logHandler("[SkunkCrafts] Applied auxiliary file sizes (\(sizes.count) entries)")
+                    }
+                }
+            }
+        }
+
+        return manifestItems
+    }
+
     func checkAddonStatus(
         folderURL: URL,
         config: SkunkCraftsConfig,
         logHandler: @Sendable @escaping @MainActor (String) -> Void = { _ in }
     ) async throws -> (latestVersion: String?, isUpdateAvailable: Bool, statusMessage: String) {
-        var effectiveBaseURLString = config.baseURL ?? config.remoteManifestURL
-        var effectiveZone = config.zone
-
-        if config.activeChannel != "stable" {
-            if let ch = resolveChannel(channelName: config.activeChannel, in: folderURL) {
-                if let m = ch.module { effectiveBaseURLString = m }
-                if let z = ch.zone { effectiveZone = z }
-            }
-        }
-
-        guard let baseURL = resolveBaseURL(module: effectiveBaseURLString, zone: effectiveZone) else {
+        guard let initialBaseURL = resolveInitialDepotURL(for: config, in: folderURL) else {
             await logHandler("[SkunkCrafts] No valid remote URL configured for \(config.name)")
             throw URLError(.badURL)
         }
 
-        let channelLabel = (config.isBetaEnabled || config.activeChannel.lowercased() != "stable") ? " (\(config.activeChannel.capitalized) Channel)" : ""
-        await logHandler("[SkunkCrafts] Checking \(config.name)\(channelLabel) from \(baseURL.absoluteString)...")
+        let isNonMain = config.isBetaEnabled || config.activeChannel.lowercased() != "stable"
+        let channelLabel = isNonMain ? " (\(config.activeChannel) Channel)" : ""
+        await logHandler("[SkunkCrafts] Checking \(config.name)\(channelLabel) from \(initialBaseURL.absoluteString)...")
 
         var localVersion = config.version
         let standardLocalConfigURL = folderURL.appendingPathComponent("skunkcrafts_updater.cfg")
@@ -1050,83 +1614,55 @@ actor SkunkCraftsUpdaterService {
             localVersion = parsed.version
         }
 
-        // 1. Fetch remote config (always skunkcrafts_updater.cfg on the depot)
-        var remoteVersion: String? = nil
-        var remoteProtocol: Int? = nil
-        var remoteManifestName: String? = nil
-        var remoteLocked: Bool = false
+        // 1. Fetch remote config (with 4.2.3 HTTP 404 fallback to first public channel)
+        let (configContent, baseURL, usedFallbackChannel) = try await fetchRemoteConfigWith404Fallback(
+            baseURL: initialBaseURL,
+            config: config,
+            logHandler: logHandler
+        )
+        let remote = parseRemoteConfigMetadata(from: configContent)
 
-        let remoteConfigURL = baseURL.appendingPathComponent("skunkcrafts_updater.cfg")
-        let timestamp = "\(Int(Date().timeIntervalSince1970))"
-        var configContent: String? = try? await fetchTextContent(from: remoteConfigURL, queryParam: ("t", timestamp))
-
-        // Client 4.2.3+ fallback: if main depot 404s, fall back to first public channel
-        if configContent == nil && config.activeChannel == "stable" {
-            if let firstPublic = config.availableChannels.first(where: { $0.lowercased() != "stable" }),
-               let fallbackURL = resolveBaseURL(module: firstPublic, zone: nil) ?? resolveBaseURL(module: config.baseURL, zone: nil) {
-                await logHandler("[SkunkCrafts] Main depot has no release yet (HTTP 404), checking public channel '\(firstPublic)'")
-                configContent = try? await fetchTextContent(from: fallbackURL.appendingPathComponent("skunkcrafts_updater.cfg"), queryParam: ("t", timestamp))
-            }
-        }
-
-        if let configContent = configContent {
-            let lines = configContent.components(separatedBy: .newlines)
-            for line in lines {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                let parts = trimmed.contains("|") ? trimmed.components(separatedBy: "|") : trimmed.components(separatedBy: "=")
-                if parts.count >= 2 {
-                    let k = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
-                    let v = parts[1].trimmingCharacters(in: .whitespaces)
-                    if k == "version" || k == "build" {
-                        remoteVersion = v
-                    } else if k == "protocol" {
-                        if let p = Int(v) { remoteProtocol = p }
-                    } else if k == "manifest" {
-                        remoteManifestName = v
-                    } else if k == "locked" {
-                        remoteLocked = (v.lowercased() == "true" || v == "1")
-                    }
-                }
-            }
-        }
-
-        if remoteLocked {
+        if remote.isLocked {
             await logHandler("[SkunkCrafts] Remote repository is locked for maintenance.")
-            return (remoteVersion ?? localVersion, false, "Repository locked for maintenance")
+            return (remote.version ?? localVersion, false, "Repository locked for maintenance")
         }
 
-        let effectiveProtocol = remoteProtocol ?? config.protocolLevel
+        let isProductionDepot = (config.activeChannel.lowercased() == "stable" && usedFallbackChannel == nil)
+        let prodNormURL = productionNormalizedURL(in: folderURL, fallbackURL: initialBaseURL, isProductionDepot: isProductionDepot)
+
+        // Sync public channels (§2.6, 4.2.0+) and non-version local cfg metadata (§1.2, §2.7, §5.3)
+        syncPublicChannels(remote.publicChannels, in: folderURL, isProductionDepot: isProductionDepot, productionBaseURL: prodNormURL)
+        if FileManager.default.fileExists(atPath: standardLocalConfigURL.path) {
+            try? updateLocalConfigFile(
+                at: standardLocalConfigURL,
+                remoteName: remote.name,
+                remoteVersion: nil,
+                remoteModule: remote.module,
+                remoteZone: remote.zone,
+                mainName: remote.mainName,
+                packKeys: remote.packKeys,
+                isStable: isProductionDepot,
+                clearMainName: isProductionDepot && remote.mainName == nil,
+                changelogPath: remote.changelogPath,
+                readmePath: remote.readmePath
+            )
+        }
+
+        let remoteVersion = remote.version
+        let effectiveProtocol = remote.protocolLevel ?? config.protocolLevel
+        let effectiveManifestName = remote.manifestFileName ?? config.manifestFileName
         await logHandler("[SkunkCrafts] Remote version: \(remoteVersion ?? "unknown") (protocol \(effectiveProtocol))")
 
         // 2. Fetch remote manifest/whitelist
-        var manifestItems: [SkunkCraftsFileItem] = []
         let versionQuery: (key: String, value: String)? = remoteVersion != nil ? ("v", remoteVersion!) : nil
-
-        if effectiveProtocol >= 2 {
-            let manifestName = remoteManifestName ?? config.manifestFileName ?? "skunkcrafts_updater_manifest.txt"
-            let manifestURL = baseURL.appendingPathComponent(manifestName)
-            if let manifestText = try? await fetchTextContent(from: manifestURL, queryParam: versionQuery) {
-                manifestItems = parseManifest(content: manifestText)
-                await logHandler("[SkunkCrafts] Fetched \(manifestName) (\(manifestItems.count) entries, protocol 2)")
-            }
-        } else {
-            let whitelistURL = baseURL.appendingPathComponent("skunkcrafts_updater_whitelist.txt")
-            if let whitelistText = try? await fetchTextContent(from: whitelistURL, queryParam: versionQuery) {
-                manifestItems = parseWhitelist(content: whitelistText)
-                await logHandler("[SkunkCrafts] Fetched skunkcrafts_updater_whitelist.txt (\(manifestItems.count) entries, protocol 1)")
-            }
-            let sizesURL = baseURL.appendingPathComponent("skunkcrafts_updater_sizeslist.txt")
-            if let sizesText = try? await fetchTextContent(from: sizesURL, queryParam: versionQuery) {
-                let sizes = parseSizesList(content: sizesText)
-                manifestItems = manifestItems.map { item in
-                    if let s = sizes[item.relativePath] {
-                        return SkunkCraftsFileItem(relativePath: item.relativePath, expectedCRC: item.expectedCRC, expectedSize: s)
-                    }
-                    return item
-                }
-                await logHandler("[SkunkCrafts] Applied auxiliary file sizes (\(sizes.count) entries)")
-            }
-        }
+        var manifestItems = await fetchManifestItems(
+            from: baseURL,
+            protocolLevel: effectiveProtocol,
+            manifestName: effectiveManifestName,
+            versionQuery: versionQuery,
+            includeSizes: true,
+            logHandler: logHandler
+        )
 
         // Exclude client files from remote checks
         manifestItems = manifestItems.filter { !isProtectedClientFile($0.relativePath) }
@@ -1241,19 +1777,10 @@ actor SkunkCraftsUpdaterService {
         logHandler: @Sendable @escaping @MainActor (String) -> Void = { _ in },
         progressHandler: @Sendable @escaping @MainActor (String, Double) -> Void
     ) async throws {
-        var effectiveBaseURLString = config.baseURL ?? config.remoteManifestURL
-        var effectiveZone = config.zone
+        guard let initialBaseURL = resolveInitialDepotURL(for: config, in: addonFolder) else { return }
 
-        if config.activeChannel != "stable" {
-            if let ch = resolveChannel(channelName: config.activeChannel, in: addonFolder) {
-                if let m = ch.module { effectiveBaseURLString = m }
-                if let z = ch.zone { effectiveZone = z }
-            }
-        }
-
-        guard let baseURL = resolveBaseURL(module: effectiveBaseURLString, zone: effectiveZone) else { return }
-
-        let channelLabel = (config.isBetaEnabled || config.activeChannel.lowercased() != "stable") ? " (\(config.activeChannel.capitalized) Channel)" : ""
+        let isNonMain = config.isBetaEnabled || config.activeChannel.lowercased() != "stable"
+        let channelLabel = isNonMain ? " (\(config.activeChannel) Channel)" : ""
         await logHandler("[SkunkCrafts] Starting update check for \(config.name)\(channelLabel)...")
 
         var localVersion = config.version
@@ -1262,84 +1789,36 @@ actor SkunkCraftsUpdaterService {
             localVersion = parsed.version
         }
 
-        // 1. Fetch remote config (always skunkcrafts_updater.cfg)
-        var remoteVersion: String? = nil
-        var remoteProtocol: Int? = nil
-        var remoteManifestName: String? = nil
-        var remoteName: String? = nil
-        var remoteModule: String? = nil
-        var remoteZone: String? = nil
-        var remoteMainName: String? = nil
-        var remotePackKeys: [String: String] = [:]
+        // 1. Fetch remote config (with 4.2.3 HTTP 404 fallback to first public channel)
+        let (configContent, baseURL, usedFallbackChannel) = try await fetchRemoteConfigWith404Fallback(
+            baseURL: initialBaseURL,
+            config: config,
+            logHandler: logHandler
+        )
+        let remote = parseRemoteConfigMetadata(from: configContent)
 
-        let remoteConfigURL = baseURL.appendingPathComponent("skunkcrafts_updater.cfg")
-        let timestamp = "\(Int(Date().timeIntervalSince1970))"
-        var configContent: String? = try? await fetchTextContent(from: remoteConfigURL, queryParam: ("t", timestamp))
-
-        if configContent == nil && config.activeChannel == "stable" {
-            if let firstPublic = config.availableChannels.first(where: { $0.lowercased() != "stable" }),
-               let fallbackURL = resolveBaseURL(module: firstPublic, zone: nil) ?? resolveBaseURL(module: config.baseURL, zone: nil) {
-                await logHandler("[SkunkCrafts] Main depot has no release yet; fetching config from public channel '\(firstPublic)'")
-                configContent = try? await fetchTextContent(from: fallbackURL.appendingPathComponent("skunkcrafts_updater.cfg"), queryParam: ("t", timestamp))
-            }
+        if remote.isLocked {
+            await logHandler("[SkunkCrafts] Remote repository is locked for maintenance; skipping download.")
+            throw AppError.custom("Repository locked for maintenance")
         }
 
-        if let configContent = configContent {
-            let lines = configContent.components(separatedBy: .newlines)
-            for line in lines {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                let parts = trimmed.contains("|") ? trimmed.components(separatedBy: "|") : trimmed.components(separatedBy: "=")
-                if parts.count >= 2 {
-                    let k = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
-                    let v = parts[1].trimmingCharacters(in: .whitespaces)
-                    if k == "version" || k == "build" {
-                        remoteVersion = v
-                    } else if k == "name" {
-                        remoteName = v
-                    } else if k == "module" || k == "url" || k == "base_url" {
-                        remoteModule = v
-                    } else if k == "zone" {
-                        remoteZone = v
-                    } else if k == "protocol" {
-                        if let p = Int(v) { remoteProtocol = p }
-                    } else if k == "manifest" {
-                        remoteManifestName = v
-                    } else if k == "main_name" {
-                        remoteMainName = v
-                    } else if ["pack", "member", "pack_name", "pack_members"].contains(k) {
-                        remotePackKeys[k] = v
-                    }
-                }
-            }
-        }
+        let isProductionDepot = (config.activeChannel.lowercased() == "stable" && usedFallbackChannel == nil)
+        let prodNormURL = productionNormalizedURL(in: addonFolder, fallbackURL: initialBaseURL, isProductionDepot: isProductionDepot)
+        syncPublicChannels(remote.publicChannels, in: addonFolder, isProductionDepot: isProductionDepot, productionBaseURL: prodNormURL)
 
-        let effectiveProtocol = remoteProtocol ?? config.protocolLevel
+        let remoteVersion = remote.version
+        let effectiveProtocol = remote.protocolLevel ?? config.protocolLevel
+        let effectiveManifestName = remote.manifestFileName ?? config.manifestFileName
         let versionQuery: (key: String, value: String)? = remoteVersion != nil ? ("v", remoteVersion!) : nil
 
         // 2. Fetch remote manifest
-        var manifestItems: [SkunkCraftsFileItem] = []
-        if effectiveProtocol >= 2 {
-            let manifestName = remoteManifestName ?? config.manifestFileName ?? "skunkcrafts_updater_manifest.txt"
-            let manifestURL = baseURL.appendingPathComponent(manifestName)
-            if let manifestText = try? await fetchTextContent(from: manifestURL, queryParam: versionQuery) {
-                manifestItems = parseManifest(content: manifestText)
-            }
-        } else {
-            let whitelistURL = baseURL.appendingPathComponent("skunkcrafts_updater_whitelist.txt")
-            if let whitelistText = try? await fetchTextContent(from: whitelistURL, queryParam: versionQuery) {
-                manifestItems = parseWhitelist(content: whitelistText)
-            }
-            let sizesURL = baseURL.appendingPathComponent("skunkcrafts_updater_sizeslist.txt")
-            if let sizesText = try? await fetchTextContent(from: sizesURL, queryParam: versionQuery) {
-                let sizes = parseSizesList(content: sizesText)
-                manifestItems = manifestItems.map { item in
-                    if let s = sizes[item.relativePath] {
-                        return SkunkCraftsFileItem(relativePath: item.relativePath, expectedCRC: item.expectedCRC, expectedSize: s)
-                    }
-                    return item
-                }
-            }
-        }
+        var manifestItems = await fetchManifestItems(
+            from: baseURL,
+            protocolLevel: effectiveProtocol,
+            manifestName: effectiveManifestName,
+            versionQuery: versionQuery,
+            includeSizes: true
+        )
 
         // Never download or check client files from remote depot
         manifestItems = manifestItems.filter { !isProtectedClientFile($0.relativePath) }
@@ -1426,19 +1905,24 @@ actor SkunkCraftsUpdaterService {
         }
 
         guard !filesToDownload.isEmpty || !filesToDelete.isEmpty else {
-            // If files match but remoteVersion differs, update local configuration version in place
-            if let rVer = remoteVersion, localVersion != rVer {
+            // If files match but remoteVersion or metadata differs, update local configuration in place
+            if (remoteVersion != nil && localVersion != remoteVersion) || FileManager.default.fileExists(atPath: standardLocalConfigURL.path) {
                 try? updateLocalConfigFile(
                     at: standardLocalConfigURL,
-                    remoteName: remoteName,
-                    remoteVersion: rVer,
-                    remoteModule: remoteModule,
-                    remoteZone: remoteZone,
-                    mainName: remoteMainName,
-                    packKeys: remotePackKeys,
-                    isStable: config.activeChannel == "stable"
+                    remoteName: remote.name,
+                    remoteVersion: remoteVersion,
+                    remoteModule: remote.module,
+                    remoteZone: remote.zone,
+                    mainName: remote.mainName,
+                    packKeys: remote.packKeys,
+                    isStable: isProductionDepot,
+                    clearMainName: isProductionDepot && remote.mainName == nil,
+                    changelogPath: remote.changelogPath,
+                    readmePath: remote.readmePath
                 )
-                await logHandler("[SkunkCrafts] Local configuration version updated to \(rVer).")
+                if let rVer = remoteVersion, localVersion != rVer {
+                    await logHandler("[SkunkCrafts] Local configuration version updated to \(rVer).")
+                }
             }
             await logHandler("[SkunkCrafts] All files are already up to date.")
             await progressHandler("Up to date", 1.0)
@@ -1517,13 +2001,16 @@ actor SkunkCraftsUpdaterService {
         // 8. Update local configuration in place (never replace whole file)
         try? updateLocalConfigFile(
             at: standardLocalConfigURL,
-            remoteName: remoteName,
+            remoteName: remote.name,
             remoteVersion: remoteVersion,
-            remoteModule: remoteModule,
-            remoteZone: remoteZone,
-            mainName: remoteMainName,
-            packKeys: remotePackKeys,
-            isStable: config.activeChannel == "stable"
+            remoteModule: remote.module,
+            remoteZone: remote.zone,
+            mainName: remote.mainName,
+            packKeys: remote.packKeys,
+            isStable: isProductionDepot,
+            clearMainName: isProductionDepot && remote.mainName == nil,
+            changelogPath: remote.changelogPath,
+            readmePath: remote.readmePath
         )
 
         // 9. Save CRC cache
@@ -1543,22 +2030,99 @@ actor SkunkCraftsUpdaterService {
         await progressHandler("Up to date", 1.0)
     }
 
+    private func fetchRemoteDocFile(
+        path: String,
+        from baseURL: URL,
+        versionQuery: (key: String, value: String)?
+    ) async -> String? {
+        let relativeEncoded = path
+            .split(separator: "/")
+            .map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
+            .joined(separator: "/")
+        guard let fileURL = URL(string: relativeEncoded, relativeTo: baseURL),
+              let content = try? await fetchTextContent(from: fileURL, queryParam: versionQuery),
+              !content.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return content
+    }
+
+    private nonisolated func findRootFileCaseInsensitive(_ targetName: String, in folderURL: URL) -> URL? {
+        guard let contents = try? FileManager.default.contentsOfDirectory(atPath: folderURL.path) else {
+            return nil
+        }
+        let targetLower = targetName.lowercased()
+        if let match = contents.first(where: { $0.lowercased() == targetLower }) {
+            return folderURL.appendingPathComponent(match)
+        }
+        return nil
+    }
+
     func fetchReleaseNotes(
         for addonFolder: URL,
         config: SkunkCraftsConfig,
         logHandler: @Sendable @escaping @MainActor (String) -> Void = { _ in }
     ) async throws -> String? {
-        let baseURL = resolveBaseURL(module: config.baseURL ?? config.remoteManifestURL, zone: config.zone)
+        if let initialBaseURL = resolveInitialDepotURL(for: config, in: addonFolder) {
+            if let (configContent, baseURL, _) = try? await fetchRemoteConfigWith404Fallback(
+                baseURL: initialBaseURL,
+                config: config,
+                logHandler: logHandler
+            ) {
+                let remote = parseRemoteConfigMetadata(from: configContent)
+                let effectiveProtocol = remote.protocolLevel ?? config.protocolLevel
+                let effectiveManifestName = remote.manifestFileName ?? config.manifestFileName
+                let ver = remote.version ?? config.version
+                let versionQuery: (key: String, value: String)? = ver != nil ? ("v", ver!) : nil
 
-        // 1. Explicit changelog or readme configured
-        if let changelog = config.changelogPath, !changelog.isEmpty {
-            if let baseURL,
-               let encoded = changelog.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-               let remoteURL = URL(string: encoded, relativeTo: baseURL),
-               let content = try? await fetchTextContent(from: remoteURL),
-               !content.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
-                return content
+                // 1. Explicit changelog path configured
+                let explicitChangelog = remote.changelogPath ?? config.changelogPath
+                if let changelog = explicitChangelog, !changelog.isEmpty,
+                   let content = await fetchRemoteDocFile(path: changelog, from: baseURL, versionQuery: versionQuery) {
+                    return content
+                }
+
+                // 2. Discover changelog / readme in remote manifest (4.2.12 case-insensitive root matching)
+                await logHandler("[SkunkCrafts] Searching for changelog / release notes in remote manifest for \(config.name)...")
+                let candidatePaths = await fetchManifestItems(
+                    from: baseURL,
+                    protocolLevel: effectiveProtocol,
+                    manifestName: effectiveManifestName,
+                    versionQuery: versionQuery,
+                    includeSizes: false
+                ).map(\.relativePath)
+
+                if let rootChangelog = candidatePaths.first(where: { $0.lowercased() == "changelog.txt" }),
+                   let content = await fetchRemoteDocFile(path: rootChangelog, from: baseURL, versionQuery: versionQuery) {
+                    return content
+                }
+
+                if let bestMatch = ChangelogFinder.bestChangelogMatch(in: candidatePaths),
+                   let content = await fetchRemoteDocFile(path: bestMatch, from: baseURL, versionQuery: versionQuery) {
+                    await logHandler("[SkunkCrafts] Found release notes candidate: \(bestMatch)")
+                    return content
+                }
+
+                // 3. Explicit readme path configured
+                let explicitReadme = remote.readmePath ?? config.readmePath
+                if let readme = explicitReadme, !readme.isEmpty,
+                   let content = await fetchRemoteDocFile(path: readme, from: baseURL, versionQuery: versionQuery) {
+                    return content
+                }
+
+                // 4. Case-insensitive root readme.txt from manifest (4.2.12)
+                if let rootReadme = candidatePaths.first(where: { $0.lowercased() == "readme.txt" }),
+                   let content = await fetchRemoteDocFile(path: rootReadme, from: baseURL, versionQuery: versionQuery) {
+                    return content
+                }
+
+                // §1.5: A depot that publishes neither file shows none (do not show stale local copy from another channel)
+                return nil
             }
+        }
+
+        // Offline / pre-first-check fallback: load local changelog or readme installed with the addon (§1.5)
+        if let changelog = config.changelogPath, !changelog.isEmpty {
             let localURL = addonFolder.appendingPathComponent(changelog)
             if let content = try? String(contentsOf: localURL, encoding: .utf8),
                !content.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
@@ -1566,14 +2130,21 @@ actor SkunkCraftsUpdaterService {
             }
         }
 
+        if let localRootChangelog = findRootFileCaseInsensitive("changelog.txt", in: addonFolder),
+           let content = try? String(contentsOf: localRootChangelog, encoding: .utf8),
+           !content.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
+            await logHandler("[SkunkCrafts] Loaded local release notes from \(localRootChangelog.lastPathComponent)")
+            return content
+        }
+
+        if let localURL = ChangelogFinder.findLocalChangelog(in: addonFolder),
+           let content = try? String(contentsOf: localURL, encoding: .utf8),
+           !content.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
+            await logHandler("[SkunkCrafts] Loaded local release notes from \(localURL.lastPathComponent)")
+            return content
+        }
+
         if let readme = config.readmePath, !readme.isEmpty {
-            if let baseURL,
-               let encoded = readme.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-               let remoteURL = URL(string: encoded, relativeTo: baseURL),
-               let content = try? await fetchTextContent(from: remoteURL),
-               !content.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
-                return content
-            }
             let localURL = addonFolder.appendingPathComponent(readme)
             if let content = try? String(contentsOf: localURL, encoding: .utf8),
                !content.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
@@ -1581,41 +2152,10 @@ actor SkunkCraftsUpdaterService {
             }
         }
 
-        // 2. Discover changelog in remote manifest
-        if let baseURL {
-            await logHandler("[SkunkCrafts] Searching for changelog / release notes in remote manifest for \(config.name)...")
-
-            var candidatePaths: [String] = []
-            if config.protocolLevel >= 2 {
-                let manifestName = config.manifestFileName ?? "skunkcrafts_updater_manifest.txt"
-                if let manifestText = try? await fetchTextContent(from: baseURL.appendingPathComponent(manifestName)) {
-                    candidatePaths = parseManifest(content: manifestText).map(\.relativePath)
-                }
-            } else {
-                if let whitelistText = try? await fetchTextContent(from: baseURL.appendingPathComponent("skunkcrafts_updater_whitelist.txt")) {
-                    candidatePaths = parseWhitelist(content: whitelistText).map(\.relativePath)
-                }
-            }
-
-            if let bestMatch = ChangelogFinder.bestChangelogMatch(in: candidatePaths) {
-                await logHandler("[SkunkCrafts] Found release notes candidate: \(bestMatch)")
-                let relativeEncoded = bestMatch
-                    .split(separator: "/")
-                    .map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
-                    .joined(separator: "/")
-                if let fileURL = URL(string: relativeEncoded, relativeTo: baseURL),
-                   let content = try? await fetchTextContent(from: fileURL),
-                   !content.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
-                    return content
-                }
-            }
-        }
-
-        // 3. Fallback to local file in addon folder
-        if let localURL = ChangelogFinder.findLocalChangelog(in: addonFolder),
-           let content = try? String(contentsOf: localURL, encoding: .utf8),
+        if let localRootReadme = findRootFileCaseInsensitive("readme.txt", in: addonFolder),
+           let content = try? String(contentsOf: localRootReadme, encoding: .utf8),
            !content.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
-            await logHandler("[SkunkCrafts] Loaded local release notes from \(localURL.lastPathComponent)")
+            await logHandler("[SkunkCrafts] Loaded local readme from \(localRootReadme.lastPathComponent)")
             return content
         }
 
@@ -1626,11 +2166,8 @@ actor SkunkCraftsUpdaterService {
 // MARK: - AddonUpdater Conformance
 
 extension SkunkCraftsUpdaterService: AddonUpdater {
-    func checkStatus(
-        for addon: UpdateManager.UpdatableAddon,
-        logHandler: @Sendable @escaping @MainActor (String) -> Void = { _ in }
-    ) async throws -> AddonUpdateCheckResult {
-        var config = parseConfig(at: addon.configFileURL, defaultName: addon.name) ?? SkunkCraftsConfig(
+    private func resolvedConfig(for addon: UpdateManager.UpdatableAddon) -> SkunkCraftsConfig {
+        var config = parseConfig(at: addon.configFileURL, defaultName: addon.name, overrideChannel: addon.activeChannel) ?? SkunkCraftsConfig(
             name: addon.name,
             version: addon.currentVersion,
             remoteManifestURL: addon.remoteManifestURL,
@@ -1640,6 +2177,14 @@ extension SkunkCraftsUpdaterService: AddonUpdater {
         )
         config.activeChannel = addon.activeChannel
         config.isBetaEnabled = addon.isBetaEnabled || (addon.activeChannel.lowercased() == "beta")
+        return config
+    }
+
+    func checkStatus(
+        for addon: UpdateManager.UpdatableAddon,
+        logHandler: @Sendable @escaping @MainActor (String) -> Void = { _ in }
+    ) async throws -> AddonUpdateCheckResult {
+        let config = resolvedConfig(for: addon)
         let result = try await checkAddonStatus(folderURL: addon.folderURL, config: config, logHandler: logHandler)
         return AddonUpdateCheckResult(
             latestVersion: result.latestVersion,
@@ -1653,16 +2198,7 @@ extension SkunkCraftsUpdaterService: AddonUpdater {
         logHandler: @Sendable @escaping @MainActor (String) -> Void = { _ in },
         progressHandler: @Sendable @escaping @MainActor (String, Double) -> Void
     ) async throws {
-        var config = parseConfig(at: addon.configFileURL, defaultName: addon.name) ?? SkunkCraftsConfig(
-            name: addon.name,
-            version: addon.currentVersion,
-            remoteManifestURL: addon.remoteManifestURL,
-            baseURL: nil,
-            configFileName: addon.configFileURL.lastPathComponent,
-            isBetaEnabled: addon.isBetaEnabled
-        )
-        config.activeChannel = addon.activeChannel
-        config.isBetaEnabled = addon.isBetaEnabled || (addon.activeChannel.lowercased() == "beta")
+        let config = resolvedConfig(for: addon)
         try await downloadAndApplyUpdates(
             for: addon.folderURL,
             config: config,
@@ -1675,16 +2211,7 @@ extension SkunkCraftsUpdaterService: AddonUpdater {
         for addon: UpdateManager.UpdatableAddon,
         logHandler: @Sendable @escaping @MainActor (String) -> Void = { _ in }
     ) async throws -> String? {
-        var config = parseConfig(at: addon.configFileURL, defaultName: addon.name) ?? SkunkCraftsConfig(
-            name: addon.name,
-            version: addon.currentVersion,
-            remoteManifestURL: addon.remoteManifestURL,
-            baseURL: nil,
-            configFileName: addon.configFileURL.lastPathComponent,
-            isBetaEnabled: addon.isBetaEnabled
-        )
-        config.activeChannel = addon.activeChannel
-        config.isBetaEnabled = addon.isBetaEnabled || (addon.activeChannel.lowercased() == "beta")
+        let config = resolvedConfig(for: addon)
         return try await fetchReleaseNotes(for: addon.folderURL, config: config, logHandler: logHandler)
     }
 }

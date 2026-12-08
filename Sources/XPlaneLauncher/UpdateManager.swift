@@ -150,7 +150,7 @@ class UpdateManager {
 
     struct UpdatableAddon: Identifiable, Equatable, Hashable, Sendable {
         let id = UUID()
-        let name: String
+        var name: String
         let addonCategory: AddonCategory
         let folderName: String
         let folderURL: URL
@@ -171,6 +171,7 @@ class UpdateManager {
         var packId: String? = nil
         var memberId: String? = nil
         var packName: String? = nil
+        var packMembers: [SkunkCraftsPackMember] = []
 
         var persistenceKey: String {
             "\(addonCategory.rawValue.lowercased()):\(folderName)"
@@ -197,7 +198,8 @@ class UpdateManager {
             mainChannelName: String? = nil,
             packId: String? = nil,
             memberId: String? = nil,
-            packName: String? = nil
+            packName: String? = nil,
+            packMembers: [SkunkCraftsPackMember] = []
         ) {
             self.name = name
             self.addonCategory = addonCategory
@@ -220,6 +222,7 @@ class UpdateManager {
             self.packId = packId
             self.memberId = memberId
             self.packName = packName
+            self.packMembers = packMembers
         }
     }
 
@@ -364,6 +367,26 @@ class UpdateManager {
         var mainChannelName: String? {
             members.compactMap(\.mainChannelName).first(where: { !$0.isEmpty })
         }
+
+        /// Pack members declared in `pack_members` that are not currently installed (PUBLISHING.md §5.5).
+        var missingMembers: [SkunkCraftsPackMember] {
+            let installedIds = Set(
+                members
+                    .compactMap { $0.memberId?.trimmingCharacters(in: .whitespaces).lowercased() }
+                    .filter { !$0.isEmpty }
+            )
+            var seen = Set<String>()
+            var missing: [SkunkCraftsPackMember] = []
+            for member in members {
+                for decl in member.packMembers {
+                    let mLower = decl.memberId.lowercased()
+                    guard !installedIds.contains(mLower), !seen.contains(mLower) else { continue }
+                    seen.insert(mLower)
+                    missing.append(decl)
+                }
+            }
+            return missing
+        }
     }
 
     enum UpdatableItem: Identifiable, Equatable, Hashable, Sendable {
@@ -501,7 +524,8 @@ class UpdateManager {
         mainChannelName: String?,
         packId: String?,
         memberId: String?,
-        packName: String?
+        packName: String?,
+        packMembers: [SkunkCraftsPackMember]
     ) {
         if type == .skunkcrafts {
             if let config = SkunkCraftsUpdaterService.shared.parseConfig(at: url, defaultName: defaultName, overrideChannel: overrideChannel) {
@@ -515,7 +539,8 @@ class UpdateManager {
                     config.mainName,
                     config.packId,
                     config.memberId,
-                    config.packName
+                    config.packName,
+                    config.packMembers
                 )
             }
         } else if type == .xUpdater {
@@ -531,20 +556,123 @@ class UpdateManager {
                     nil,
                     nil,
                     nil,
-                    nil
+                    nil,
+                    []
                 )
             }
         }
-        return (defaultName, nil, nil, ["stable"], "stable", "stable", nil, nil, nil, nil)
+        return (defaultName, nil, nil, ["stable"], "stable", "stable", nil, nil, nil, nil, [])
     }
 
-    private nonisolated static func scanDirectoryForAddons(
+    private nonisolated static func buildUpdatableAddon(
+        in folderURL: URL,
+        updaterInfo: (type: UpdaterType, fileURL: URL),
+        category: AddonCategory,
+        channelPreferences: [String: String],
+        betaPreferences: [String: Bool]
+    ) -> UpdatableAddon {
+        let folderName = folderURL.lastPathComponent
+        let persistenceKey = "\(category.rawValue.lowercased()):\(folderName)"
+        let pathKey = folderURL.path
+
+        var activeConfigFileURL = updaterInfo.fileURL
+        if updaterInfo.type == .skunkcrafts {
+            SkunkCraftsUpdaterService.shared.absorbBetaFiles(in: folderURL)
+            activeConfigFileURL = folderURL.appendingPathComponent("skunkcrafts_updater.cfg")
+        }
+
+        var (parsedName, version, remoteURL, availableChannels, _, configActiveChannel, mainChannelName, packId, memberId, packName, packMembers) = parseUpdaterConfig(
+            url: activeConfigFileURL,
+            type: updaterInfo.type,
+            defaultName: folderName
+        )
+
+        var selectedChannel = configActiveChannel
+        if let pref = channelPreferences[persistenceKey] ?? channelPreferences[pathKey],
+           let canonical = availableChannels.first(where: { $0.lowercased() == pref.lowercased() }) {
+            selectedChannel = canonical
+        } else if let legacyBeta = betaPreferences[persistenceKey] ?? betaPreferences[pathKey] {
+            if legacyBeta, let betaChan = availableChannels.first(where: { $0.lowercased() == "beta" }) {
+                selectedChannel = betaChan
+            } else if !legacyBeta {
+                selectedChannel = "stable"
+            }
+        } else {
+            selectedChannel = configActiveChannel
+        }
+
+        let isBeta = (selectedChannel.lowercased() == "beta")
+
+        if updaterInfo.type == .skunkcrafts && selectedChannel.lowercased() != configActiveChannel.lowercased() {
+            let reParsed = parseUpdaterConfig(
+                url: activeConfigFileURL,
+                type: updaterInfo.type,
+                defaultName: folderName,
+                overrideChannel: selectedChannel
+            )
+            if let v = reParsed.version { version = v }
+            if let u = reParsed.remoteURL { remoteURL = u }
+        }
+
+        let hasBeta = availableChannels.count > 1 || availableChannels.contains(where: { $0.lowercased() != "stable" })
+
+        return UpdatableAddon(
+            name: parsedName,
+            addonCategory: category,
+            folderName: folderName,
+            folderURL: folderURL,
+            updaterType: updaterInfo.type,
+            configFileURL: activeConfigFileURL,
+            currentVersion: version,
+            remoteManifestURL: remoteURL,
+            hasBetaChannel: hasBeta,
+            isBetaEnabled: isBeta,
+            availableChannels: availableChannels,
+            activeChannel: selectedChannel,
+            mainChannelName: mainChannelName,
+            packId: packId,
+            memberId: memberId,
+            packName: packName,
+            packMembers: packMembers
+        )
+    }
+
+    private nonisolated static func scanDirectChildrenOnly(
+        in parentURL: URL,
+        category: AddonCategory,
+        channelPreferences: [String: String],
+        betaPreferences: [String: Bool]
+    ) -> [UpdatableAddon] {
+        var results: [UpdatableAddon] = []
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(at: parentURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return results
+        }
+        for childURL in children {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: childURL.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            guard childURL.lastPathComponent.lowercased() != "(disabled)" else { continue }
+            if let updaterInfo = findUpdaterConfig(in: childURL) {
+                results.append(buildUpdatableAddon(
+                    in: childURL,
+                    updaterInfo: updaterInfo,
+                    category: category,
+                    channelPreferences: channelPreferences,
+                    betaPreferences: betaPreferences
+                ))
+            }
+        }
+        return results
+    }
+
+    nonisolated static func scanDirectoryForAddons(
         subFolderURL: URL,
         category: AddonCategory,
         channelPreferences: [String: String] = [:],
         betaPreferences: [String: Bool] = [:],
         currentDepth: Int = 0,
-        maxDepth: Int = 5
+        maxDepth: Int = 5,
+        logWarning: ((String) -> Void)? = nil
     ) -> [UpdatableAddon] {
         var results: [UpdatableAddon] = []
         guard currentDepth <= maxDepth else { return results }
@@ -555,69 +683,75 @@ class UpdateManager {
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: itemURL.path, isDirectory: &isDir), isDir.boolValue else { continue }
 
-                if let updaterInfo = findUpdaterConfig(in: itemURL) {
-                    let folderName = itemURL.lastPathComponent
-                    let persistenceKey = "\(category.rawValue.lowercased()):\(folderName)"
-                    let pathKey = itemURL.path
+                let folderLower = itemURL.lastPathComponent.lowercased()
 
-                    var activeConfigFileURL = updaterInfo.fileURL
-                    if updaterInfo.type == .skunkcrafts {
-                        SkunkCraftsUpdaterService.shared.absorbBetaFiles(in: itemURL)
-                        activeConfigFileURL = itemURL.appendingPathComponent("skunkcrafts_updater.cfg")
+                // §1.2: Never descend into "(disabled)" plugin parking folders
+                if folderLower == "(disabled)" {
+                    continue
+                }
+
+                // Client 4.2.4 (§1.8): PythonPlugins/<plugin> (1 level deep; root cfg ignored with warning)
+                if folderLower == "pythonplugins" {
+                    if findUpdaterConfig(in: itemURL) != nil {
+                        logWarning?("[SkunkCrafts] Ignoring skunkcrafts_updater.cfg at shared PythonPlugins folder: \(itemURL.path)")
                     }
+                    results.append(contentsOf: scanDirectChildrenOnly(
+                        in: itemURL,
+                        category: category,
+                        channelPreferences: channelPreferences,
+                        betaPreferences: betaPreferences
+                    ))
+                    continue
+                }
 
-                    var (parsedName, version, remoteURL, availableChannels, _, configActiveChannel, mainChannelName, packId, memberId, packName) = parseUpdaterConfig(
-                        url: activeConfigFileURL,
-                        type: updaterInfo.type,
-                        defaultName: folderName
-                    )
-
-                    var selectedChannel = configActiveChannel
-                    if let pref = channelPreferences[persistenceKey] ?? channelPreferences[pathKey],
-                       availableChannels.contains(where: { $0.lowercased() == pref.lowercased() }) {
-                        selectedChannel = pref.lowercased()
-                    } else if let legacyBeta = betaPreferences[persistenceKey] ?? betaPreferences[pathKey] {
-                        if legacyBeta && availableChannels.contains("beta") {
-                            selectedChannel = "beta"
-                        } else if !legacyBeta {
-                            selectedChannel = "stable"
+                // Client 4.2.7 (§1.8): FlyWithLua itself may be a product AND FlyWithLua/Scripts/<scripts> is scanned 1 level deep
+                if folderLower == "flywithlua" {
+                    if let updaterInfo = findUpdaterConfig(in: itemURL) {
+                        results.append(buildUpdatableAddon(
+                            in: itemURL,
+                            updaterInfo: updaterInfo,
+                            category: category,
+                            channelPreferences: channelPreferences,
+                            betaPreferences: betaPreferences
+                        ))
+                    }
+                    let scriptsURL = itemURL.appendingPathComponent("Scripts")
+                    var scriptsIsDir: ObjCBool = false
+                    if fm.fileExists(atPath: scriptsURL.path, isDirectory: &scriptsIsDir), scriptsIsDir.boolValue {
+                        if findUpdaterConfig(in: scriptsURL) != nil {
+                            logWarning?("[SkunkCrafts] Ignoring skunkcrafts_updater.cfg at shared FlyWithLua/Scripts folder: \(scriptsURL.path)")
                         }
-                    } else {
-                        selectedChannel = configActiveChannel
+                        results.append(contentsOf: scanDirectChildrenOnly(
+                            in: scriptsURL,
+                            category: .luaScript,
+                            channelPreferences: channelPreferences,
+                            betaPreferences: betaPreferences
+                        ))
                     }
+                    continue
+                }
 
-                    let isBeta = (selectedChannel.lowercased() == "beta")
-
-                    if updaterInfo.type == .skunkcrafts && selectedChannel.lowercased() != configActiveChannel.lowercased() {
-                        let reParsed = parseUpdaterConfig(
-                            url: activeConfigFileURL,
-                            type: updaterInfo.type,
-                            defaultName: folderName,
-                            overrideChannel: selectedChannel
-                        )
-                        if let v = reParsed.version { version = v }
-                        if let u = reParsed.remoteURL { remoteURL = u }
+                // Standalone Scripts inside FlyWithLua if scanning FlyWithLua directly
+                if subFolderURL.lastPathComponent.lowercased() == "flywithlua" && folderLower == "scripts" {
+                    if findUpdaterConfig(in: itemURL) != nil {
+                        logWarning?("[SkunkCrafts] Ignoring skunkcrafts_updater.cfg at shared FlyWithLua/Scripts folder: \(itemURL.path)")
                     }
+                    results.append(contentsOf: scanDirectChildrenOnly(
+                        in: itemURL,
+                        category: .luaScript,
+                        channelPreferences: channelPreferences,
+                        betaPreferences: betaPreferences
+                    ))
+                    continue
+                }
 
-                    let hasBeta = availableChannels.count > 1 || availableChannels.contains(where: { $0.lowercased() != "stable" })
-
-                    results.append(UpdatableAddon(
-                        name: parsedName,
-                        addonCategory: category,
-                        folderName: folderName,
-                        folderURL: itemURL,
-                        updaterType: updaterInfo.type,
-                        configFileURL: activeConfigFileURL,
-                        currentVersion: version,
-                        remoteManifestURL: remoteURL,
-                        hasBetaChannel: hasBeta,
-                        isBetaEnabled: isBeta,
-                        availableChannels: availableChannels,
-                        activeChannel: selectedChannel,
-                        mainChannelName: mainChannelName,
-                        packId: packId,
-                        memberId: memberId,
-                        packName: packName
+                if let updaterInfo = findUpdaterConfig(in: itemURL) {
+                    results.append(buildUpdatableAddon(
+                        in: itemURL,
+                        updaterInfo: updaterInfo,
+                        category: category,
+                        channelPreferences: channelPreferences,
+                        betaPreferences: betaPreferences
                     ))
                 } else {
                     let subResults = scanDirectoryForAddons(
@@ -626,7 +760,8 @@ class UpdateManager {
                         channelPreferences: channelPreferences,
                         betaPreferences: betaPreferences,
                         currentDepth: currentDepth + 1,
-                        maxDepth: maxDepth
+                        maxDepth: maxDepth,
+                        logWarning: logWarning
                     )
                     results.append(contentsOf: subResults)
                 }
@@ -649,8 +784,17 @@ class UpdateManager {
         let currentBetaPrefs = self.addonBetaPreferences
 
         Task {
-            let allAddons = await Task.detached(priority: .userInitiated) {
+            let scanOutput = await Task.detached(priority: .userInitiated) {
                 var results: [UpdatableAddon] = []
+                var warnings: [String] = []
+                let appendIfUnique: ([UpdatableAddon], inout [UpdatableAddon]) -> Void = { candidates, dest in
+                    for addon in candidates {
+                        if !dest.contains(where: { $0.configFileURL == addon.configFileURL }) {
+                            dest.append(addon)
+                        }
+                    }
+                }
+
                 for pool in activePools {
                     for category in AddonCategory.allCases {
                         var scannedRoots: Set<String> = []
@@ -663,9 +807,10 @@ class UpdateManager {
                                 subFolderURL: subfolderURL,
                                 category: category,
                                 channelPreferences: currentChannelPrefs,
-                                betaPreferences: currentBetaPrefs
+                                betaPreferences: currentBetaPrefs,
+                                logWarning: { warnings.append($0) }
                             )
-                            results.append(contentsOf: addons)
+                            appendIfUnique(addons, &results)
                         }
 
                         // 2. Direct pool root: if the pool is dedicated to this category or matches its name
@@ -679,21 +824,21 @@ class UpdateManager {
                                 subFolderURL: pool.url,
                                 category: category,
                                 channelPreferences: currentChannelPrefs,
-                                betaPreferences: currentBetaPrefs
+                                betaPreferences: currentBetaPrefs,
+                                logWarning: { warnings.append($0) }
                             )
-                            for addon in addons {
-                                if !results.contains(where: { $0.configFileURL == addon.configFileURL }) {
-                                    results.append(addon)
-                                }
-                            }
+                            appendIfUnique(addons, &results)
                         }
                     }
                 }
-                return results
+                return (results, warnings)
             }.value
 
+            for warning in scanOutput.1 {
+                self.log(warning, level: .warn)
+            }
             self.isScanning = false
-            self.updatableAddons = allAddons
+            self.updatableAddons = scanOutput.0
             completion?()
         }
     }
@@ -725,6 +870,46 @@ class UpdateManager {
         }
     }
 
+    private func refreshAddonMetadata(at index: Int) {
+        guard index >= 0 && index < updatableAddons.count else { return }
+        let current = updatableAddons[index]
+        guard current.updaterType == .skunkcrafts else { return }
+
+        let parsed = Self.parseUpdaterConfig(
+            url: current.configFileURL,
+            type: .skunkcrafts,
+            defaultName: current.folderName,
+            overrideChannel: nil
+        )
+        updatableAddons[index].name = parsed.name
+        updatableAddons[index].availableChannels = parsed.availableChannels
+        updatableAddons[index].hasBetaChannel = parsed.availableChannels.count > 1 || parsed.availableChannels.contains(where: { $0.lowercased() != "stable" })
+        updatableAddons[index].mainChannelName = parsed.mainChannelName
+        updatableAddons[index].packId = parsed.packId
+        updatableAddons[index].memberId = parsed.memberId
+        updatableAddons[index].packName = parsed.packName
+        updatableAddons[index].packMembers = parsed.packMembers
+
+        let resolvedChannel: String
+        if let onDisk = SkunkCraftsUpdaterService.shared.activeChannelNameFromDisk(in: current.folderURL) {
+            resolvedChannel = parsed.availableChannels.first(where: { $0.lowercased() == onDisk.lowercased() }) ?? (onDisk.lowercased() == "stable" ? "stable" : onDisk)
+        } else {
+            resolvedChannel = parsed.availableChannels.first(where: { $0.lowercased() == current.activeChannel.lowercased() }) ?? current.activeChannel
+        }
+        updatableAddons[index].activeChannel = resolvedChannel
+        updatableAddons[index].isBetaEnabled = (resolvedChannel.lowercased() == "beta")
+
+        let reparsedForChannel = Self.parseUpdaterConfig(
+            url: current.configFileURL,
+            type: .skunkcrafts,
+            defaultName: current.folderName,
+            overrideChannel: resolvedChannel
+        )
+        if let remoteURL = reparsedForChannel.remoteURL {
+            updatableAddons[index].remoteManifestURL = remoteURL
+        }
+    }
+
     func checkForUpdates(for addon: UpdatableAddon) {
         guard let index = updatableAddons.firstIndex(where: { $0.id == addon.id }) else { return }
         guard !updatableAddons[index].isChecking && !updatableAddons[index].isUpdating else { return }
@@ -753,6 +938,7 @@ class UpdateManager {
                     self.updatableAddons[i].latestVersion = result.latestVersion
                     self.updatableAddons[i].isUpdateAvailable = result.isUpdateAvailable
                     self.updatableAddons[i].statusMessage = result.statusMessage
+                    self.refreshAddonMetadata(at: i)
                 }
             } catch {
                 self.log("Error checking \(addon.name): \(error.localizedDescription)", level: .error)
@@ -790,7 +976,12 @@ class UpdateManager {
 
                 if let i = self.updatableAddons.firstIndex(where: { $0.id == addonId }) {
                     let updatedAddon = self.updatableAddons[i]
-                    let parsed = Self.parseUpdaterConfig(url: updatedAddon.configFileURL, type: updatedAddon.updaterType, defaultName: updatedAddon.name)
+                    let parsed = Self.parseUpdaterConfig(
+                        url: updatedAddon.configFileURL,
+                        type: updatedAddon.updaterType,
+                        defaultName: updatedAddon.name,
+                        overrideChannel: updatedAddon.activeChannel
+                    )
                     let finalVersion = parsed.version ?? self.updatableAddons[i].latestVersion
                     if let finalVersion {
                         self.updatableAddons[i].currentVersion = finalVersion
@@ -799,6 +990,7 @@ class UpdateManager {
                     self.updatableAddons[i].isUpdating = false
                     self.updatableAddons[i].isUpdateAvailable = false
                     self.updatableAddons[i].statusMessage = "Up to date"
+                    self.refreshAddonMetadata(at: i)
                 }
             } catch {
                 self.log("Update failed for \(addon.name): \(error.localizedDescription)", level: .error)
@@ -826,13 +1018,18 @@ class UpdateManager {
         guard let index = updatableAddons.firstIndex(where: { $0.id == addon.id }) else { return }
         guard !updatableAddons[index].isUpdating else { return }
 
-        let normalized = channel.lowercased()
-        let isBeta = (normalized == "beta")
+        let canonical: String
+        if channel.lowercased() == "stable" {
+            canonical = "stable"
+        } else {
+            canonical = addon.availableChannels.first(where: { $0.lowercased() == channel.lowercased() }) ?? channel
+        }
+        let isBeta = (canonical.lowercased() == "beta")
 
         // Update stored preferences
         var channelPrefs = addonChannelPreferences
-        channelPrefs[addon.persistenceKey] = normalized
-        channelPrefs[addon.folderURL.path] = normalized
+        channelPrefs[addon.persistenceKey] = canonical
+        channelPrefs[addon.folderURL.path] = canonical
         addonChannelPreferences = channelPrefs
 
         var betaPrefs = addonBetaPreferences
@@ -840,17 +1037,17 @@ class UpdateManager {
         betaPrefs[addon.folderURL.path] = isBeta
         addonBetaPreferences = betaPrefs
 
-        updatableAddons[index].activeChannel = normalized
+        updatableAddons[index].activeChannel = canonical
         updatableAddons[index].isBetaEnabled = isBeta
 
         // If SkunkCrafts, set channel in skunkcrafts/channel.cfg and resolve remote manifest
         if addon.updaterType == .skunkcrafts {
-            SkunkCraftsUpdaterService.shared.setChannel(normalized, in: addon.folderURL)
+            SkunkCraftsUpdaterService.shared.setChannel(canonical, in: addon.folderURL)
 
             let activeConfigFileURL = addon.folderURL.appendingPathComponent("skunkcrafts_updater.cfg")
             if FileManager.default.fileExists(atPath: activeConfigFileURL.path) {
                 updatableAddons[index].configFileURL = activeConfigFileURL
-                let parsed = Self.parseUpdaterConfig(url: activeConfigFileURL, type: .skunkcrafts, defaultName: addon.name, overrideChannel: normalized)
+                let parsed = Self.parseUpdaterConfig(url: activeConfigFileURL, type: .skunkcrafts, defaultName: addon.name, overrideChannel: canonical)
                 if let version = parsed.version {
                     updatableAddons[index].currentVersion = version
                 }
@@ -876,12 +1073,47 @@ class UpdateManager {
         updatableAddons[index].isChecking = false
         updatableAddons[index].latestVersion = nil
         updatableAddons[index].isUpdateAvailable = false
-        updatableAddons[index].statusMessage = "Channel: \(normalized.capitalized)"
+        let displayLabel = canonical.lowercased() == "stable" ? (addon.mainChannelName ?? "Main") : canonical
+        updatableAddons[index].statusMessage = "Channel: \(displayLabel)"
 
-        log("[Updates] \(addon.name): Switched to \(normalized.capitalized) channel")
+        log("[Updates] \(addon.name): Switched to \(displayLabel) channel")
 
         // Trigger immediate check on the newly selected channel
         checkForUpdates(for: updatableAddons[index])
+    }
+
+    func removeChannel(_ channel: String, for addon: UpdatableAddon) {
+        guard channel.lowercased() != "stable" else { return }
+        guard let index = updatableAddons.firstIndex(where: { $0.id == addon.id }) else { return }
+        guard !updatableAddons[index].isUpdating else { return }
+        guard addon.updaterType == .skunkcrafts else { return }
+
+        SkunkCraftsUpdaterService.shared.removeChannel(channel, in: addon.folderURL)
+        log("[Updates] \(addon.name): Removed channel '\(channel)'")
+
+        let wasActive = updatableAddons[index].activeChannel.lowercased() == channel.lowercased()
+        if wasActive {
+            var channelPrefs = addonChannelPreferences
+            channelPrefs[addon.persistenceKey] = "stable"
+            channelPrefs[addon.folderURL.path] = "stable"
+            addonChannelPreferences = channelPrefs
+
+            var betaPrefs = addonBetaPreferences
+            betaPrefs[addon.persistenceKey] = false
+            betaPrefs[addon.folderURL.path] = false
+            addonBetaPreferences = betaPrefs
+
+            updatableAddons[index].activeChannel = "stable"
+            updatableAddons[index].isBetaEnabled = false
+            updatableAddons[index].latestVersion = nil
+            updatableAddons[index].isUpdateAvailable = false
+        }
+
+        refreshAddonMetadata(at: index)
+
+        if wasActive {
+            checkForUpdates(for: updatableAddons[index])
+        }
     }
 
     func setBetaUpdatesEnabled(_ enabled: Bool, for addon: UpdatableAddon) {
@@ -913,6 +1145,100 @@ class UpdateManager {
     func setChannel(_ channel: String, forPack pack: UpdatablePack) {
         for member in pack.members {
             setChannel(channel, for: member)
+        }
+    }
+
+    func removeChannel(_ channel: String, forPack pack: UpdatablePack) {
+        for member in pack.members {
+            if member.availableChannels.contains(where: { $0.lowercased() == channel.lowercased() }) {
+                removeChannel(channel, for: member)
+            }
+        }
+    }
+
+    /// Creates a missing pack member folder after user confirmation and runs its initial update (PUBLISHING.md §5.5).
+    func installMissingPackMember(_ decl: SkunkCraftsPackMember, in pack: UpdatablePack) {
+        guard SkunkCraftsUpdaterService.shared.isPackPathAllowed(decl.defaultFolder) else {
+            log("[SkunkCrafts] Rejected disallowed pack path: \(decl.defaultFolder)", level: .error)
+            return
+        }
+
+        let normFolder = decl.defaultFolder.replacingOccurrences(of: "\\", with: "/")
+        let lowerFolder = normFolder.lowercased()
+
+        let targetCategory: AddonCategory
+        if lowerFolder.hasPrefix("custom scenery/") {
+            targetCategory = .scenery
+        } else if lowerFolder.hasPrefix("aircraft/") {
+            targetCategory = .aircraft
+        } else if lowerFolder.hasPrefix("resources/plugins/flywithlua/scripts/") {
+            targetCategory = .luaScript
+        } else if lowerFolder.hasPrefix("resources/plugins/") {
+            targetCategory = .plugin
+        } else {
+            targetCategory = pack.category
+        }
+
+        let folderName = URL(fileURLWithPath: normFolder).lastPathComponent
+        guard !folderName.isEmpty else { return }
+
+        let targetParentURL: URL
+        if targetCategory == pack.category, let existingMemberParent = pack.members.first?.folderURL.deletingLastPathComponent() {
+            targetParentURL = existingMemberParent
+        } else if let poolRoot = storagePools.first(where: { $0.isOnline && $0.isPrimary })?.url ?? storagePools.first(where: { $0.isOnline })?.url {
+            targetParentURL = PathService.shared.dataFolder(targetCategory.dataSubfolder, in: poolRoot)
+        } else if let existingMemberParent = pack.members.first?.folderURL.deletingLastPathComponent() {
+            targetParentURL = existingMemberParent
+        } else {
+            return
+        }
+
+        let destinationURL = targetParentURL.appendingPathComponent(folderName)
+        do {
+            try FileManager.default.createDirectory(at: destinationURL, withIntermediateDirectories: true)
+            let cfgURL = destinationURL.appendingPathComponent("skunkcrafts_updater.cfg")
+            let pName = pack.packName.trimmingCharacters(in: .whitespaces)
+            var content = "# created by SkunkCrafts Updater for pack member; the first update fills the folder\n"
+            content += "name|\(decl.memberId)\n"
+            content += "module|\(decl.depotURL)\n"
+            content += "version|none\n"
+            content += "zone|custom\n"
+            content += "disabled|false\n"
+            content += "pack|\(pack.packId)\n"
+            content += "member|\(decl.memberId)\n"
+            if !pName.isEmpty && pName != pack.packId {
+                content += "pack_name|\(pName)\n"
+            }
+            try content.write(to: cfgURL, atomically: true, encoding: .utf8)
+
+            let parsed = Self.parseUpdaterConfig(url: cfgURL, type: .skunkcrafts, defaultName: decl.memberId)
+            let newAddon = UpdatableAddon(
+                name: parsed.name,
+                addonCategory: targetCategory,
+                folderName: folderName,
+                folderURL: destinationURL,
+                updaterType: .skunkcrafts,
+                configFileURL: cfgURL,
+                currentVersion: parsed.version,
+                remoteManifestURL: parsed.remoteURL ?? decl.depotURL,
+                hasBetaChannel: parsed.availableChannels.count > 1,
+                isBetaEnabled: false,
+                availableChannels: parsed.availableChannels,
+                activeChannel: parsed.activeChannel,
+                mainChannelName: parsed.mainChannelName,
+                packId: pack.packId,
+                memberId: decl.memberId,
+                packName: pName.isEmpty ? nil : pName,
+                packMembers: parsed.packMembers
+            )
+
+            if !updatableAddons.contains(where: { $0.folderURL == destinationURL }) {
+                updatableAddons.append(newAddon)
+            }
+            log("[SkunkCrafts] Created pack member folder '\(folderName)' for '\(decl.memberId)' in pack '\(pack.displayName)'")
+            updateAddon(newAddon)
+        } catch {
+            log("[SkunkCrafts] Failed to create pack member folder '\(folderName)': \(error.localizedDescription)", level: .error)
         }
     }
 }
